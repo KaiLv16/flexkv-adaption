@@ -581,15 +581,50 @@ class FlexKVConnector:
             or (GLOBAL_CONFIG_FROM_ENV.enable_radixshmem
                 and _radixshmem_distributed(self.model_config, self.cache_config))
         )
+        self._prefetch_max_inflight = 0
+        self._prefetch_max_blocks = 0
         self._prefetch_wait_s = None
         if (
             self._prefetch_enabled
             and self.cache_config.use_mooncake_store_backend
             and not self._chunked_prefetch
         ):
+            from flexkv.integration.sglang.prefetch_window import (
+                install_prefetch_window,
+                parse_prefetch_max_blocks,
+                parse_prefetch_max_inflight,
+            )
+
             self._prefetch_wait_s = float(os.environ.get("FLEXKV_L3_PREFETCH_WAIT_S", "1"))
             if not math.isfinite(self._prefetch_wait_s) or self._prefetch_wait_s < 0:
                 raise ValueError("FLEXKV_L3_PREFETCH_WAIT_S must be finite and nonnegative")
+            raw_max_inflight = os.environ.get("FLEXKV_L3_PREFETCH_MAX_INFLIGHT")
+            max_running_requests = getattr(server_args, "max_running_requests", None)
+            self._prefetch_max_inflight = parse_prefetch_max_inflight(
+                raw_max_inflight,
+                max_running_requests=max_running_requests,
+            )
+            raw_max_blocks = os.environ.get("FLEXKV_L3_PREFETCH_MAX_BLOCKS")
+            self._prefetch_max_blocks = parse_prefetch_max_blocks(
+                raw_max_blocks,
+                num_cpu_blocks=getattr(self.cache_config, "num_cpu_blocks", 0),
+            )
+            install_prefetch_window(
+                self,
+                max_blocks=self._prefetch_max_blocks,
+                max_inflight=self._prefetch_max_inflight,
+            )
+            if self._prefetch_max_inflight > 0 or self._prefetch_max_blocks > 0:
+                logger.info(
+                    "[FlexKV] L3 prefetch gating enabled: max_inflight=%d "
+                    "(env=%r, max_running_requests=%r), max_blocks=%d (env=%r), wait_s=%s",
+                    self._prefetch_max_inflight,
+                    raw_max_inflight,
+                    max_running_requests,
+                    self._prefetch_max_blocks,
+                    raw_max_blocks,
+                    self._prefetch_wait_s,
+                )
         self._shutdown_done = False
 
         # Keep FlexKV lifecycle self-contained (avoid scattering hooks in
