@@ -359,6 +359,8 @@ void RegionBatchGroup::submit(const std::vector<RegionRequest> &requests_in,
                               bool sync) {
 #ifdef FLEXKV_ENABLE_GDR
   gdr_whole_completed_ = false;
+  gdr_layerwise_completed_ = false;
+  last_used_gdr_ = false;
 #endif
   if (requests_in.empty()) {
     return;
@@ -368,6 +370,7 @@ void RegionBatchGroup::submit(const std::vector<RegionRequest> &requests_in,
 #ifdef FLEXKV_ENABLE_GDR
   if (try_gdr(*requests, nullptr, 0)) {
     gdr_whole_completed_ = true;
+    last_used_gdr_ = true;
     return;
   }
 #endif
@@ -411,6 +414,8 @@ void RegionBatchGroup::submit_layerwise(
     const std::vector<int> &empty_layers, int counter_id) {
 #ifdef FLEXKV_ENABLE_GDR
   gdr_layerwise_completed_ = false;
+  gdr_whole_completed_ = false;
+  last_used_gdr_ = false;
   if (gdr_ && gdr_->ready() && !requests_in.empty() &&
       std::all_of(requests_in.begin(), requests_in.end(), [](const RegionRequest &req) {
         return req.is_host_to_device && req.backend == TransferBackendKind::AUTO;
@@ -418,6 +423,7 @@ void RegionBatchGroup::submit_layerwise(
     std::vector<RegionRequest> scratch;
     const auto &requests = prepare(requests_in, scratch);
     gdr_layerwise_completed_ = try_gdr(requests, &empty_layers, counter_id);
+    last_used_gdr_ = gdr_layerwise_completed_;
     return;
   }
 #endif
@@ -457,40 +463,47 @@ void RegionBatchGroup::submit_layerwise(
     }
   }
 
-  pool_->run_on_all(
-      [&](int rank) {
-        int open_layer = -1; // milestone whose marker is not yet recorded
-        for (int idx : order) {
-          const RegionRequest &req = requests[idx];
-          const int layer = req.milestone_layer;
-          if (layer != open_layer && open_layer >= 0) {
-            // Every request of open_layer is on the stream; the marker
-            // recorded here fires once they have all completed.
+  // Arm polling before launching per-rank streams so earlier layers notify as
+  // soon as all ranks record and complete them, overlapping transfer and compute.
+  notifier_.arm();
+
+  try {
+    pool_->run_on_all(
+        [&](int rank) {
+          int open_layer = -1; // milestone whose marker is not yet recorded
+          for (int idx : order) {
+            const RegionRequest &req = requests[idx];
+            const int layer = req.milestone_layer;
+            if (layer != open_layer && open_layer >= 0) {
+              // Every request of open_layer is on the stream; the marker
+              // recorded here fires once they have all completed.
+              notifier_.record(open_layer, rank, pool_->stream(rank));
+            }
+            if (layer >= 0) {
+              open_layer = layer;
+            }
+            if (!rank_participates(req, rank)) {
+              continue;
+            }
+            RegionTransferArgs args = build_args(req, rank);
+            launch_region(req.backend, req.use_ce_transfer, args,
+                          pool_->stream(rank), ce_config_);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+              throw std::runtime_error(
+                  "region '" + regions_[req.region_index].desc.name +
+                  "': " + cudaGetErrorString(err));
+            }
+          }
+          if (open_layer >= 0) {
             notifier_.record(open_layer, rank, pool_->stream(rank));
           }
-          if (layer >= 0) {
-            open_layer = layer;
-          }
-          if (!rank_participates(req, rank)) {
-            continue;
-          }
-          RegionTransferArgs args = build_args(req, rank);
-          launch_region(req.backend, req.use_ce_transfer, args,
-                        pool_->stream(rank), ce_config_);
-          cudaError_t err = cudaGetLastError();
-          if (err != cudaSuccess) {
-            throw std::runtime_error(
-                "region '" + regions_[req.region_index].desc.name +
-                "': " + cudaGetErrorString(err));
-          }
-        }
-        if (open_layer >= 0) {
-          notifier_.record(open_layer, rank, pool_->stream(rank));
-        }
-      },
-      "submit_region_batch_layerwise");
-
-  notifier_.arm();
+        },
+        "submit_region_batch_layerwise");
+  } catch (...) {
+    notifier_.cancel_polling();
+    throw;
+  }
 }
 
 bool RegionBatchGroup::wait_layer_completion(double timeout_s,

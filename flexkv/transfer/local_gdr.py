@@ -6,6 +6,7 @@ import select
 import socket
 import tempfile
 import threading
+import time
 
 _PROTOCOL = "flexkv-local-gdr-2"
 _TIMEOUT = 30
@@ -15,6 +16,36 @@ _PEER_CLOSED = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
 
 class LocalGdrQuarantined(RuntimeError):
     """The transfer session lost its DMA drain guarantee."""
+
+
+class StopSignal:
+    """Crash-safe cross-process stop flag backed by lock-free shared memory.
+
+    Unlike multiprocessing.Event (which uses Condition/Semaphore and deadlocks in
+    notify_all() if a waiter process dies mid-wait), setting or polling a raw
+    shared byte never blocks on a dead peer.
+    """
+
+    def __init__(self, mp_ctx):
+        self._flag = mp_ctx.RawValue("b", 0)
+
+    def set(self) -> None:
+        self._flag.value = 1
+
+    def is_set(self) -> bool:
+        return bool(self._flag.value)
+
+    def wait(self, timeout=None, poll_interval_s: float = 0.01) -> bool:
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while not self._flag.value:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(poll_interval_s, remaining))
+            else:
+                time.sleep(poll_interval_s)
+        return True
 
 
 def enabled(direction=None):
@@ -160,6 +191,7 @@ class Owner:
 
         targets = []
         posted_possible = False
+        session_reason = "unknown"
         try:
             with conn, conn.makefile("rwb", buffering=0) as stream:
                 conn.settimeout(_TIMEOUT)
@@ -177,6 +209,7 @@ class Owner:
                         targets.append(self.endpoint.accept(sender))
                 _write(stream, {"protocol": _PROTOCOL, "qpns": targets})
                 if stream.read(1) != b"C":
+                    session_reason = "handshake_eof"
                     return
                 # The sender can post only after acknowledging connection and
                 # receiving its lease confirmation. Treat lost confirmation as unsafe.
@@ -192,6 +225,7 @@ class Owner:
                         c_ext.gdr_serve_owner_commands(conn.fileno(), self.device, profile_on)
                     )
                     if not drained:
+                        session_reason = "eof"
                         return
                     if profile_on:
                         _emit_diag(
@@ -246,6 +280,7 @@ class Owner:
                         stream.flush()
                         return
                     else:
+                        session_reason = "eof" if not command else f"bad_cmd:{command!r}"
                         return
                     stream.write(b"A")
                     stream.flush()
@@ -256,6 +291,7 @@ class Owner:
                         prof[base + 1] += t1 - t0
                         prof[base + 2] += t2 - t0
         except Exception as exc:
+            session_reason = f"exc:{type(exc).__name__}:{exc}"
             self._log.error("Local GDR owner session failed: %s", exc)
         finally:
             with self.lock:
@@ -265,7 +301,11 @@ class Owner:
                         # A dropped connection does not revoke DMA. Retain the
                         # original allocation and its target until isolation.
                         self.uncertain = True
-                        self._log.error("Local GDR Owner lease lost; allocation retained")
+                        self._log.error(
+                            "Local GDR Owner lease lost; allocation retained "
+                            "(device=%s pid=%s reason=%s)",
+                            self.device, os.getpid(), session_reason,
+                        )
                     else:
                         for target in targets:
                             try:

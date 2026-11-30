@@ -2,6 +2,7 @@
 #include "gdr/region_adapter.h"
 
 #include "device_thread_pool.h"
+#include "logging.h"
 #include "region_batch.h"
 
 #include <algorithm>
@@ -517,8 +518,12 @@ void RegionAdapter::run(DeviceThreadPool &threads,
       if (failure) std::rethrow_exception(failure);
     }
   } catch (const std::exception &e) {
+    FLEXKV_LOG_ERROR("[GDR-DIAG] RegionAdapter::run failed h2d=%d err=%s",
+                     static_cast<int>(h2d), e.what());
     throw UnsafeTransfer(e.what());
   }
+  FLEXKV_LOG_ERROR("[GDR-DIAG] RegionAdapter::run failed h2d=%d err=unknown",
+                   static_cast<int>(h2d));
   throw UnsafeTransfer("GDR: rank dispatch failed");
 }
 

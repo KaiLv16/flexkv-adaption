@@ -13,9 +13,11 @@ already holds.
 """
 
 import gc
+import faulthandler
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -371,19 +373,37 @@ class TransferWorkerBase(ABC):
 
 
         try:
+            from flexkv import c_ext
+            install_crash = getattr(c_ext, "install_crash_handler", None)
+            if install_crash is not None:
+                install_crash()
+        except Exception as e:
+            flexkv_logger.warning(
+                f"[worker {worker_id}] failed to install native crash handler: {e}"
+            )
+        try:
+            faulthandler.enable(file=sys.stderr, all_threads=True)
+        except Exception as e:
+            flexkv_logger.warning(
+                f"[worker {worker_id}] failed to enable Python faulthandler: {e}"
+            )
+
+        try:
             worker = cls.__new__(cls)
             worker.__init__(
                 worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor, *args, **kwargs
             )
             ready_event.set()
             worker.run()
-        except Exception as e:
-            # Init / run failure: log then re-raise so process exitcode != 0.
-            # SIGTERM → SystemExit is BaseException and bypasses this handler,
-            # still hitting ``finally`` for unpin.
+        except BaseException as e:
+            # Init / run failure (including SystemExit from SIGTERM): log and
+            # flush streams before teardown so unexpected exits never disappear.
             flexkv_logger.error(
-                f"[worker {worker_id}] exited with error during init/run: {e}"
+                f"[worker {worker_id}] exiting via {type(e).__name__}: {e}"
             )
+            with suppress(Exception):
+                sys.stdout.flush()
+                sys.stderr.flush()
             raise
         finally:
             if worker is not None:

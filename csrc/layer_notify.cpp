@@ -205,6 +205,7 @@ void LayerNotifier::begin_layer(int layer) {
     for (size_t r = 0; r < device_ids_.size(); ++r) {
       b.per_rank_events[r] = event_for(layer, static_cast<int>(r));
     }
+    b.recorded_ranks = std::make_unique<std::atomic<int>>(0);
   } else if (table_.enabled()) {
     // One counter shared by this layer's ranks; the last callback frees it.
     b.hostfunc_counter = new std::atomic<int>(0);
@@ -226,6 +227,7 @@ void LayerNotifier::record(int layer, int rank, cudaStream_t stream) {
   LayerBatch &b = batches_[batch_of_layer_[layer]];
   if (mode_ == LayerNotifyMode::POLLING) {
     cudaEventRecord(b.per_rank_events[rank], stream);
+    b.recorded_ranks->fetch_add(1, std::memory_order_release);
     return;
   }
   // HOSTFUNC: one callback per rank; whichever arrives last posts the fd and
@@ -281,6 +283,11 @@ void LayerNotifier::run_polling_round() {
     LayerBatch &b = batches_[next];
     if (b.notified) {
       poll_next_.fetch_add(1, std::memory_order_acq_rel);
+      continue;
+    }
+    if (b.recorded_ranks->load(std::memory_order_acquire) <
+        static_cast<int>(device_ids_.size())) {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
       continue;
     }
 
@@ -352,6 +359,10 @@ bool LayerNotifier::wait(double timeout_s, std::string *error_out) {
     return false;
   }
   return true;
+}
+
+void LayerNotifier::cancel_polling() {
+  quiesce_polling();
 }
 
 void LayerNotifier::quiesce_polling() {

@@ -1,10 +1,12 @@
 """Regressions for local GDR Owner leases and fault propagation."""
 
 import importlib.util
+import multiprocessing as mp
 import os
 import socket
 import sys
 import threading
+import time
 import types
 import unittest
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -20,6 +22,48 @@ spec = importlib.util.spec_from_file_location(
 )
 local_gdr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(local_gdr)
+
+
+def _stop_signal_waiter(flag, started_q, woken_q=None):
+    sig = local_gdr.StopSignal.__new__(local_gdr.StopSignal)
+    sig._flag = flag
+    started_q.put(os.getpid())
+    ok = sig.wait(timeout=10.0)
+    if woken_q is not None:
+        woken_q.put(ok)
+
+
+class StopSignalTest(unittest.TestCase):
+    def test_stop_signal_survives_killed_waiter(self):
+        ctx = mp.get_context("spawn")
+        stop = local_gdr.StopSignal(ctx)
+        self.assertFalse(stop.is_set())
+
+        started_q = ctx.Queue()
+        woken_q = ctx.Queue()
+        victim = ctx.Process(target=_stop_signal_waiter, args=(stop._flag, started_q))
+        survivor = ctx.Process(target=_stop_signal_waiter, args=(stop._flag, started_q, woken_q))
+        victim.start()
+        survivor.start()
+        self.addCleanup(lambda: victim.is_alive() and victim.kill())
+        self.addCleanup(lambda: survivor.is_alive() and survivor.kill())
+
+        pids = {started_q.get(timeout=10.0), started_q.get(timeout=10.0)}
+        self.assertEqual(len(pids), 2)
+        time.sleep(0.05)
+
+        # Simulate a worker dying mid-wait via SIGSEGV/SIGKILL.
+        victim.kill()
+        victim.join(timeout=5.0)
+
+        t0 = time.monotonic()
+        stop.set()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(stop.is_set())
+        self.assertTrue(woken_q.get(timeout=5.0))
+        survivor.join(timeout=5.0)
+        self.assertEqual(survivor.exitcode, 0)
 
 
 class LocalGdrLeaseTest(unittest.TestCase):

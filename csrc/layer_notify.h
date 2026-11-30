@@ -33,6 +33,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -120,6 +121,9 @@ public:
   // callbacks are already armed by record()).
   void arm();
 
+  // Stop an armed polling round early (e.g. if submission throws mid-loop).
+  void cancel_polling();
+
   // Block until every declared layer has been posted. Returns false on a
   // hard CUDA error or timeout, filling ``error_out`` when non-null.
   //
@@ -132,6 +136,11 @@ private:
     int layer = 0;
     std::vector<cudaEvent_t> per_rank_events; // POLLING only
     bool notified = false;                    // POLLING only
+    // POLLING only: number of ranks that have recorded their event for this
+    // layer in the current transfer. Gating cudaEventQuery on all ranks
+    // recording lets arm() run before submission starts without reading stale
+    // completed events from the previous transfer.
+    std::unique_ptr<std::atomic<int>> recorded_ranks;
     // HOSTFUNC only: arrival counter shared by this layer's per-rank
     // callbacks. Owned by the callbacks, not by this struct -- a callback can
     // still be pending when the next reset() clears batches_, so freeing it

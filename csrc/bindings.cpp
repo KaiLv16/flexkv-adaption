@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <torch/extension.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <csignal>
+#include <execinfo.h>
+#endif
 
 #include "cache_utils.h"
 #include "gds/gds_manager.h"
@@ -413,7 +417,70 @@ bool create_gds_file_binding(GDSManager &manager, const std::string &filename,
 }
 #endif
 
+#ifdef __linux__
+namespace {
+void write_stderr_all(const char *buf, size_t len) noexcept {
+  while (len > 0) {
+    ssize_t n = ::write(STDERR_FILENO, buf, len);
+    if (n <= 0) {
+      break;
+    }
+    buf += n;
+    len -= static_cast<size_t>(n);
+  }
+}
+
+void worker_crash_signal_handler(int sig) noexcept {
+  const char prefix[] = "\n[FlexKV-Native-Crash] signal=";
+  write_stderr_all(prefix, sizeof(prefix) - 1);
+  char num[16];
+  int pos = 0;
+  unsigned int val = sig < 0 ? static_cast<unsigned int>(-sig) : static_cast<unsigned int>(sig);
+  if (sig < 0) {
+    num[pos++] = '-';
+  }
+  char digits[12];
+  int dpos = 0;
+  do {
+    digits[dpos++] = static_cast<char>('0' + (val % 10));
+    val /= 10;
+  } while (val > 0 && dpos < 12);
+  while (dpos > 0) {
+    num[pos++] = digits[--dpos];
+  }
+  num[pos++] = '\n';
+  write_stderr_all(num, static_cast<size_t>(pos));
+
+  void *frames[64];
+  const int n_frames = ::backtrace(frames, 64);
+  if (n_frames > 0) {
+    ::backtrace_symbols_fd(frames, n_frames, STDERR_FILENO);
+  }
+  const char suffix[] = "[FlexKV-Native-Crash] end\n";
+  write_stderr_all(suffix, sizeof(suffix) - 1);
+  std::raise(sig);
+}
+
+void install_crash_handler_impl() noexcept {
+  struct sigaction sa {};
+  sa.sa_handler = worker_crash_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESETHAND;
+  const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL};
+  for (int sig : sigs) {
+    ::sigaction(sig, &sa, nullptr);
+  }
+}
+}  // namespace
+#else
+namespace {
+void install_crash_handler_impl() noexcept {}
+}  // namespace
+#endif
+
 PYBIND11_MODULE(c_ext, m) {
+  m.def("install_crash_handler", &install_crash_handler_impl,
+        "Install native signal handler emitting C++ backtrace to stderr");
   m.def("_register_host_region", &flexkv::register_host_region);
   m.def("_unregister_host_region", &flexkv::unregister_host_region);
   m.def("ce_trace_enabled", &flexkv::ce_trace_enabled);
@@ -764,6 +831,8 @@ PYBIND11_MODULE(c_ext, m) {
       .def_property_readonly("num_regions",
                              &flexkv::RegionBatchGroup::num_regions)
       .def_property_readonly("num_gpus", &flexkv::RegionBatchGroup::num_gpus)
+      .def_property_readonly("last_used_gdr",
+                             &flexkv::RegionBatchGroup::last_used_gdr)
       .def("submit", &flexkv::RegionBatchGroup::submit, py::arg("requests"),
            py::arg("sync") = true,
            // Fans out to per-rank threads; with sync=true each ends in

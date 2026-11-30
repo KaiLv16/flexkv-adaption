@@ -19,6 +19,7 @@ import time
 import multiprocessing as mp
 import selectors
 import os
+import sys
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import contextlib
@@ -53,7 +54,7 @@ from flexkv.transfer.compression import build_compressors, NullCompressionStrate
 from flexkv.transfer.cuda_sync import synchronize_cuda_devices
 from flexkv.transfer.completion import CompletionContract
 from flexkv.transfer.layer_eventfd import build_layerwise_eventfd_socket_path
-from flexkv.transfer.local_gdr import LocalGdrQuarantined
+from flexkv.transfer.local_gdr import LocalGdrQuarantined, StopSignal
 from flexkv.transfer.worker_op import WorkerTransferIncident, WorkerTransferResult
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig, GLOBAL_CONFIG_FROM_ENV,
@@ -368,7 +369,7 @@ class TransferEngine:
         h2d = local_direction == "h2d"
         local_gdr = local_direction is not None and enabled(local_direction)
         if local_gdr and self._local_gdr_stop is None:
-            self._local_gdr_stop = self.mp_ctx.Event()
+            self._local_gdr_stop = StopSignal(self.mp_ctx)
         worker = GPUCPUTransferWorker.create_worker(
             mp_ctx=self.mp_ctx,
             finished_ops_queue=self.finished_ops_queue,
@@ -1014,7 +1015,20 @@ class TransferEngine:
                 events = sel.select()
                 for key, _ in events:
                     if isinstance(key.data, WorkerHandle):
-                        self._quarantine_local_gdr(f"Worker {key.data.worker_id} exited")
+                        worker = key.data
+                        with contextlib.suppress(Exception):
+                            worker.process.join(timeout=0.05)
+                        exitcode = worker.process.exitcode
+                        pid = worker.process.pid
+                        flexkv_logger.error(
+                            "Local GDR worker exited: worker=%s pid=%s exitcode=%s",
+                            worker.worker_id, pid, exitcode,
+                        )
+                        with contextlib.suppress(Exception):
+                            sys.stdout.flush()
+                        self._quarantine_local_gdr(
+                            f"Worker {worker.worker_id} exited (pid={pid}, exitcode={exitcode})"
+                        )
                         break
                 if self._local_gdr_incident:
                     break
@@ -1581,6 +1595,8 @@ class TransferEngine:
         # session fault separately so the task layer retains its reservations.
         self.completed_queue.put(LocalGdrQuarantined(reason))
         flexkv_logger.error("Local GDR quarantined; transfer graph and pools retained: %s", reason)
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
 
     def _check_local_gdr(self) -> None:
         if self._local_gdr_incident:

@@ -204,6 +204,13 @@ public:
   std::vector<std::vector<uint64_t>> gdr_counters() const;
   std::vector<std::vector<uint64_t>> gdr_profile() const;
 #endif
+  bool last_used_gdr() const {
+#ifdef FLEXKV_ENABLE_GDR
+    return last_used_gdr_;
+#else
+    return false;
+#endif
+  }
   // Re-point one region's device tensors after a GPU hot remap.  Drains
   // first: the old pointers may still be in flight.
   void update_region_gpu_ptrs(int region_index,
@@ -214,6 +221,7 @@ private:
   std::unique_ptr<gdr::RegionAdapter> gdr_;
   bool gdr_layerwise_completed_ = false;
   bool gdr_whole_completed_ = false;
+  bool last_used_gdr_ = false;
   std::atomic<bool> gdr_stopped_{false};
   bool try_gdr(const std::vector<RegionRequest> &requests,
                const std::vector<int> *empty_layers, int counter_id);

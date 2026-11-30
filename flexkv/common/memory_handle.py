@@ -503,7 +503,8 @@ def _is_vmm_pointer(data_ptr: int) -> bool:
     the caller falls back to the existing cudaIpc path (which then errors
     out cleanly on a truly non-shareable allocation).
     """
-    if libcuda is None:
+    # P800 may report legacy_ok=0 even for ordinary GPU allocations.
+    if libcuda is None or os.environ.get("FLEXKV_DISABLE_VMM_PROBE", "0") == "1":
         return False
     legacy_ok = ctypes.c_uint(0)
     result = libcuda.cuPointerGetAttribute(
