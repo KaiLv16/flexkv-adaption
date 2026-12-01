@@ -239,6 +239,27 @@ class MooncakeStoreConfig:
             global_segment_size / 1024 / 1024 / 1024,
         )
 
+        # Optional env override for PUT chunk size. Keeping default 0 preserves
+        # any value from mooncake.json (0 = single unbounded batch_put_from).
+        # Setting 128-256 MiB alongside FLEXKV_MOONCAKE_REVERSE_ORDER_PUT=1
+        # lets _bounded_io submit tail-to-head slices serially so prefix head
+        # blocks receive strictly newer lease timestamps than tail blocks.
+        max_put_batch_bytes = config.get("max_put_batch_bytes", 0)
+        raw_max_put = os.getenv("FLEXKV_MOONCAKE_MAX_PUT_BATCH_BYTES", "").strip()
+        if raw_max_put:
+            try:
+                env_max_put = int(raw_max_put)
+            except ValueError as exc:
+                raise ValueError(
+                    f"FLEXKV_MOONCAKE_MAX_PUT_BATCH_BYTES must be an integer, got {raw_max_put!r}"
+                ) from exc
+            if env_max_put < 0:
+                raise ValueError(
+                    f"FLEXKV_MOONCAKE_MAX_PUT_BATCH_BYTES must be >= 0, got {env_max_put}"
+                )
+            if env_max_put > 0:
+                max_put_batch_bytes = env_max_put
+
         return cls(
             master_addr=config["master_addr"],
             metadata_server=config["metadata_server"],
@@ -250,8 +271,17 @@ class MooncakeStoreConfig:
             ssd_offload_path=config["ssd_offload_path"],
             master_metrics_port=config["master_metrics_port"],
             max_get_batch_bytes=config.get("max_get_batch_bytes", 0),
-            max_put_batch_bytes=config.get("max_put_batch_bytes", 0),
+            max_put_batch_bytes=max_put_batch_bytes,
         )
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if raw in ("0", "1"):
+        return raw == "1"
+    raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +309,25 @@ class MooncakeStoreClient:
         )
         if self._get_concurrency > 1 and self._get_max_inflight_bytes <= 0:
             raise ValueError("parallel Get requires a positive aggregate byte budget")
+        # Opt-in reverse-order (tail -> head) submission for Mooncake LRU anti-hole
+        # protection. All three default to False so baseline behavior is unchanged.
+        self._reverse_order_put = _parse_bool_env("FLEXKV_MOONCAKE_REVERSE_ORDER_PUT", False)
+        self._reverse_order_get = _parse_bool_env("FLEXKV_MOONCAKE_REVERSE_ORDER_GET", False)
+        self._reverse_order_exists = _parse_bool_env("FLEXKV_MOONCAKE_REVERSE_ORDER_EXISTS", False)
+        if (
+            self._reverse_order_put
+            or self._reverse_order_get
+            or self._reverse_order_exists
+            or self._config.max_put_batch_bytes > 0
+        ):
+            flexkv_logger.info(
+                "[MooncakeStoreClient] eviction/LRU options: reverse_put=%s, "
+                "reverse_get=%s, reverse_exists=%s, max_put_batch_bytes=%d",
+                self._reverse_order_put,
+                self._reverse_order_get,
+                self._reverse_order_exists,
+                self._config.max_put_batch_bytes,
+            )
         self._get_lock = threading.Lock()
         self._get_closed = False
         self._get_executor = (
@@ -608,6 +657,14 @@ class MooncakeStoreClient:
                 set_results[i] = 0
 
         if len(set_keys) > 0:
+            # Submit missing keys tail -> head when reverse-order PUT is enabled so
+            # prefix head blocks finish PutEnd last (newest lease timestamp).
+            # Reversing set_indices alongside keeps set_results in caller order.
+            if getattr(self, "_reverse_order_put", False) and len(set_keys) > 1:
+                set_keys = set_keys[::-1]
+                set_buffer_ptrs = set_buffer_ptrs[::-1]
+                set_buffer_sizes = set_buffer_sizes[::-1]
+                set_indices = set_indices[::-1]
             start_time = time.perf_counter()
             put_results = self.zero_copy_put_impl(
                 set_keys, set_buffer_ptrs, set_buffer_sizes
@@ -646,10 +703,26 @@ class MooncakeStoreClient:
             if limit and any(size > limit for size in buffer_sizes):
                 raise ValueError(f"Mooncake block exceeds the {limit}-byte batch limit")
             if self._get_executor is None:
+                # Reverse GET submits tail -> head so lease refreshes on cache hits
+                # preserve the "tail older, head newer" ordering; results are
+                # mapped back to the caller's original key order.
+                if getattr(self, "_reverse_order_get", False) and len(key_strs) > 1:
+                    raw = self.zero_copy_get_impl(
+                        key_strs[::-1], buffer_ptrs[::-1], buffer_sizes[::-1]
+                    )
+                    self._check_result_count(raw, len(key_strs), "batch_get_into")
+                    return [
+                        actual == expected
+                        for actual, expected in zip(reversed(raw), buffer_sizes, strict=True)
+                    ]
                 # Keep main's raw-byte batching contract and serial default.
                 raw = self.zero_copy_get_impl(key_strs, buffer_ptrs, buffer_sizes)
                 self._check_result_count(raw, len(key_strs), "batch_get_into")
                 return [actual == expected for actual, expected in zip(raw, buffer_sizes, strict=True)]
+            if getattr(self, "_reverse_order_get", False) and len(key_strs) > 1:
+                return self._parallel_get(
+                    key_strs[::-1], buffer_ptrs[::-1], buffer_sizes[::-1]
+                )[::-1]
             return self._parallel_get(key_strs, buffer_ptrs, buffer_sizes)
 
     def _parallel_get(
@@ -801,6 +874,12 @@ class MooncakeStoreClient:
         self._ensure_setup()
         if not keys_strs:
             return []
+        # Query tail -> head when reverse-order EXISTS is enabled so existence
+        # probes refresh head leases last while returning caller-order statuses.
+        if getattr(self, "_reverse_order_exists", False) and len(keys_strs) > 1:
+            results = self._store.batch_is_exist(list(reversed(keys_strs)))
+            self._check_result_count(results, len(keys_strs), "batch_is_exist")
+            return list(reversed(results))
         results = self._store.batch_is_exist(keys_strs)
         self._check_result_count(results, len(keys_strs), "batch_is_exist")
         return results
