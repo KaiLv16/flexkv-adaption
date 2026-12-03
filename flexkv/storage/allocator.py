@@ -58,36 +58,61 @@ _MFD_CLOEXEC = 0x0001
 _DEV_SHM_DIR = "/dev/shm"
 
 
+class _OwnedFd:
+    """Single-owner fd holder preventing double-close between error paths and finalizers."""
+
+    __slots__ = ("fd",)
+
+    def __init__(self, fd: int) -> None:
+        self.fd = int(fd)
+
+    def close(self) -> None:
+        fd = self.fd
+        if fd >= 0:
+            self.fd = -1
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _create_shmem_fd(name: str) -> Tuple[int, str]:
     """Create a closable anonymous shmem fd without requiring os.memfd_create."""
-    if hasattr(os, "memfd_create"):
-        fd = os.memfd_create(name, getattr(os, "MFD_CLOEXEC", _MFD_CLOEXEC))
-        return fd, "memfd"
+    memfd_fn = getattr(os, "memfd_create", None)
+    if memfd_fn is not None:
+        try:
+            fd = memfd_fn(name, getattr(os, "MFD_CLOEXEC", _MFD_CLOEXEC))
+            if fd >= 0:
+                return int(fd), "memfd"
+        except OSError:
+            pass
 
     if sys.platform.startswith("linux"):
         nr = _MEMFD_CREATE_SYSCALLS.get(platform.machine().lower())
         if nr is not None:
-            libc = ctypes.CDLL(None, use_errno=True)
-            libc.syscall.restype = ctypes.c_long
-            fd = libc.syscall(
-                ctypes.c_long(nr),
-                ctypes.c_char_p(name.encode("utf-8")),
-                ctypes.c_uint(_MFD_CLOEXEC),
-            )
-            if fd >= 0:
-                return int(fd), "memfd_syscall"
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                fd = libc.syscall(
+                    ctypes.c_long(nr),
+                    ctypes.c_char_p(name.encode("utf-8")),
+                    ctypes.c_uint(_MFD_CLOEXEC),
+                )
+                if fd >= 0:
+                    return int(fd), "memfd_syscall"
+            except OSError:
+                pass
 
     if os.path.isdir(_DEV_SHM_DIR):
         shm_path = os.path.join(_DEV_SHM_DIR, f"{name}_{os.getpid()}_{time.monotonic_ns()}")
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(shm_path, flags, 0o600)
+        fd = -1
         try:
+            fd = os.open(shm_path, flags, 0o600)
             os.unlink(shm_path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
-        return fd, "dev_shm"
+            return int(fd), "dev_shm"
+        except OSError:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
     return -1, ""
 
@@ -135,13 +160,16 @@ def _alloc_memfd_cpu_tensor(
     if nbytes <= 0:
         return None, None
 
-    fd, backend = _create_shmem_fd("flexkv_cpu_kv_pool")
-    if fd < 0:
-        return None, None
+    owned_fd: Optional[_OwnedFd] = None
     mm: Optional[mmap.mmap] = None
+    attached_to_storage = False
     try:
-        os.ftruncate(fd, nbytes)
-        mm = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED,
+        fd, backend = _create_shmem_fd("flexkv_cpu_kv_pool")
+        if fd < 0:
+            return None, None
+        owned_fd = _OwnedFd(fd)
+        os.ftruncate(owned_fd.fd, nbytes)
+        mm = mmap.mmap(owned_fd.fd, nbytes, flags=mmap.MAP_SHARED,
                        prot=mmap.PROT_READ | mmap.PROT_WRITE)
         numa_bound = False
         if regions:
@@ -149,12 +177,15 @@ def _alloc_memfd_cpu_tensor(
             numa_bound = flexkv_numa.bind_cpu_pool(
                 ctypes.addressof(tmp), regions, nbytes, "CPUAllocator")
             del tmp
-        populate_s = _populate_memfd_single_thread(fd, nbytes)
+        populate_s = _populate_memfd_single_thread(owned_fd.fd, nbytes)
         tensor = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes).view(dtype)[:num_elements]
-        weakref.finalize(tensor, _cleanup_memfd_mmap, mm, fd)
+        attached_to_storage = True
+        weakref.finalize(mm, owned_fd.close)
+        # PyTorch's StorageImpl holds the strong reference to ``mm`` until the last
+        # tensor/view/alias referencing this pool is garbage-collected.
         mm = None
         handle = MemfdTensorHandle(
-            path=f"/proc/{os.getpid()}/fd/{fd}",
+            path=f"/proc/{os.getpid()}/fd/{owned_fd.fd}",
             num_elements=num_elements,
             dtype=dtype,
             nbytes=nbytes,
@@ -170,11 +201,11 @@ def _alloc_memfd_cpu_tensor(
                 f"(populated in {populate_s:.1f}s)")
         return tensor, handle
     except Exception as e:  # noqa: BLE001
-        if mm is not None:
+        if mm is not None and not attached_to_storage:
             with contextlib.suppress(Exception):
                 mm.close()
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if owned_fd is not None:
+            owned_fd.close()
         flexkv_logger.warning(
             f"[CPUAllocator] memfd shared CPU pool allocation failed ({e}); "
             "falling back to legacy allocation")
@@ -570,17 +601,6 @@ def slot_store_pool_tensor(store: Any, kind: Any, dtype: torch.dtype,
     return tensor
 
 
-def _cleanup_memfd_mmap(mm: mmap.mmap, owner_fd: int) -> None:
-    try:
-        mm.close()
-    except BufferError:
-        pass
-    finally:
-        if owner_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(owner_fd)
-
-
 def _materialize_shareable_memfd_tensor(
     path: str,
     num_elements: int,
@@ -609,8 +629,13 @@ def _materialize_shareable_memfd_tensor(
         raise
     finally:
         os.close(fd)
-    tensor = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes).view(dtype)[:num_elements]
-    weakref.finalize(tensor, _cleanup_memfd_mmap, mm, -1)
+    try:
+        tensor = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes).view(dtype)[:num_elements]
+    except Exception:
+        with contextlib.suppress(Exception):
+            mm.close()
+        raise
+    # StorageImpl keeps ``mm`` alive until every tensor/view sharing it is gone.
     return tensor
 
 

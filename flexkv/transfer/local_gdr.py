@@ -382,10 +382,13 @@ def attach_routes(group, devices, tensors, host_tensors):
     readbacks = int(os.environ.get("FLEXKV_GDR_READBACKS", "0"))
     if not 0 <= readbacks <= 16:
         raise ValueError("FLEXKV_GDR_READBACKS must be 0 (auto) or 1..16")
+    host_list = list(host_tensors)
     t_total = time.monotonic()
     total_host_reg_s = 0.0
+    num_ranks = 0
     try:
         for rank, device in enumerate(devices):
+            num_ranks += 1
             views = {}
             identity = None
             for tensor in tensors:
@@ -415,7 +418,7 @@ def attach_routes(group, devices, tensors, host_tensors):
             eff_r_sge = getattr(sender, "read_sge_limit", 1)
             eff_wr_api = int(bool(getattr(sender, "uses_wr_api", False)))
             t_reg = time.monotonic()
-            for host in host_tensors:
+            for host in host_list:
                 sender.register_host(host)
             host_reg_s = time.monotonic() - t_reg
             total_host_reg_s += host_reg_s
@@ -447,6 +450,10 @@ def attach_routes(group, devices, tensors, host_tensors):
                 rank, device, nic, qp_count, eff_h2d_qps, eff_d2h_qps,
                 depth, eff_w_sge, eff_r_sge, eff_wr_api, host_reg_s,
             )
+        flexkv_logger.info(
+            "Local GDR routes attached: ranks=%d hosts=%d host_reg=%.2fs total=%.2fs",
+            num_ranks, len(host_list), total_host_reg_s, time.monotonic() - t_total,
+        )
     except BaseException:
         try:
             close_routes(group, confirmed)
@@ -454,10 +461,6 @@ def attach_routes(group, devices, tensors, host_tensors):
             for conn in leases:
                 conn.close()
         raise
-    flexkv_logger.info(
-        "Local GDR routes attached: ranks=%d hosts=%d host_reg=%.2fs total=%.2fs",
-        len(devices), len(host_tensors), total_host_reg_s, time.monotonic() - t_total,
-    )
     return leases
 
 

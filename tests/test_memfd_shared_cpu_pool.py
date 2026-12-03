@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import gc
 import mmap
 import os
@@ -328,6 +329,189 @@ class MemfdSharedCpuPoolTest(unittest.TestCase):
             mock_bind.assert_called_once()
             del handle
             gc.collect()
+
+    def test_p1_view_keeps_owner_and_worker_mmap_alive_until_last_view_dies(self):
+        layout = self._layout(num_block=8)
+        nbytes = layout.get_total_elements() * torch.bfloat16.itemsize
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            backing_path = tmp.name
+        try:
+            os.unlink(backing_path)
+            created_fds = []
+
+            def fake_memfd_create(_name, _flags=0):
+                fd = os.open(backing_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                created_fds.append(fd)
+                return fd
+
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "0",
+                    "FLEXKV_CPU_SHARED_MEMFD": "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), patch.object(
+                os, "memfd_create", side_effect=fake_memfd_create, create=True
+            ):
+                numa.get_spread_nodes.cache_clear()
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+
+            owner_fd = created_fds[0]
+            # Write sentinel bytes into worker mapping, then drop original worker tensor
+            # while keeping a view ``worker_alias = worker_tensor[1:]``.
+            worker_tensor = alloc.MemfdTensorHandle(
+                path=backing_path,
+                num_elements=handle.data.numel(),
+                dtype=torch.bfloat16,
+                nbytes=nbytes,
+            ).get_tensor()
+            worker_u8 = worker_tensor.view(torch.uint8)
+            worker_u8[2] = 0x3C
+            worker_u8[3] = 0x5A
+            del worker_u8
+            worker_alias = worker_tensor[1:]
+            del worker_tensor
+            gc.collect()
+            w_u8 = worker_alias.view(torch.uint8)
+            self.assertEqual(int(w_u8[0].item()), 0x3C)
+            self.assertEqual(int(w_u8[1].item()), 0x5A)
+            del w_u8
+            del worker_alias
+            gc.collect()
+
+            # Owner side: drop handle + original tensor while keeping owner_alias = tensor[1:].
+            owner_alias = handle.data[1:]
+            del handle
+            gc.collect()
+            # owner_fd MUST still be open and owner_alias MUST read intact data.
+            os.fstat(owner_fd)
+            o_u8 = owner_alias.view(torch.uint8)
+            self.assertEqual(int(o_u8[0].item()), 0x3C)
+            self.assertEqual(int(o_u8[1].item()), 0x5A)
+            del o_u8
+            del owner_alias
+            gc.collect()
+
+            # Only after the last view dies should owner_fd be closed.
+            with self.assertRaises(OSError) as ctx:
+                os.fstat(owner_fd)
+            self.assertEqual(ctx.exception.errno, errno.EBADF)
+        finally:
+            if os.path.exists(backing_path):
+                os.unlink(backing_path)
+
+    def test_p2_os_memfd_create_enosys_falls_back_cleanly(self):
+        layout = self._layout(num_block=8)
+        with tempfile.TemporaryDirectory() as shm_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "0",
+                    "FLEXKV_CPU_SHARED_MEMFD": "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), patch.object(
+                os, "memfd_create",
+                side_effect=OSError(errno.ENOSYS, "not implemented"),
+                create=True,
+            ), patch.object(
+                sys, "platform", "linux"
+            ), patch.object(
+                alloc, "_DEV_SHM_DIR", shm_dir
+            ):
+                class _EnosysLibc:
+                    class _Syscall:
+                        restype = None
+
+                        def __call__(self, *args):
+                            return -1
+
+                    def __init__(self):
+                        self.syscall = self._Syscall()
+
+                with patch.object(ctypes, "CDLL", return_value=_EnosysLibc()):
+                    handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+
+                self.assertIsInstance(handle.worker_data, alloc.MemfdTensorHandle)
+                self.assertEqual(os.listdir(shm_dir), [])
+                del handle
+                gc.collect()
+
+            # When /dev/shm also fails with OSError, gracefully fall back to legacy torch.empty.
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "0",
+                    "FLEXKV_CPU_SHARED_MEMFD": "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), patch.object(
+                os, "memfd_create",
+                side_effect=OSError(errno.ENOSYS, "not implemented"),
+                create=True,
+            ), patch.object(
+                sys, "platform", "darwin"
+            ), patch.object(
+                alloc, "_DEV_SHM_DIR", "/nonexistent_dev_shm_dir_xyz"
+            ):
+                handle_legacy = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+                self.assertIsNone(handle_legacy.worker_data)
+                self.assertEqual(handle_legacy.data.numel(), layout.get_total_elements())
+
+    def test_p2_post_finalizer_exception_closes_fd_exactly_once(self):
+        layout = self._layout(num_block=32)
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            backing_path = tmp.name
+        try:
+            os.unlink(backing_path)
+            created_fds = []
+            closed_fds = []
+            orig_close = os.close
+
+            def fake_memfd_create(_name, _flags=0):
+                fd = os.open(backing_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                created_fds.append(fd)
+                return fd
+
+            def tracking_close(fd):
+                if fd in created_fds:
+                    closed_fds.append(fd)
+                return orig_close(fd)
+
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), patch.object(
+                numa, "get_spread_nodes", return_value=(0, 1)
+            ), patch.object(
+                numa, "bind_cpu_pool", return_value=True
+            ), patch.object(
+                numa, "describe_cpu_pool_placement",
+                side_effect=RuntimeError("injected diagnostic failure"),
+            ), patch.object(
+                os, "memfd_create", side_effect=fake_memfd_create, create=True
+            ), patch.object(
+                os, "close", side_effect=tracking_close
+            ), _without_new_shared_fd_cpu():
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+                gc.collect()
+
+            self.assertIsNone(handle.worker_data)
+            self.assertEqual(len(created_fds), 1)
+            self.assertEqual(closed_fds, created_fds)
+            del handle
+            gc.collect()
+        finally:
+            if os.path.exists(backing_path):
+                os.unlink(backing_path)
 
 
 if __name__ == "__main__":
