@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -129,6 +130,119 @@ class AttachRoutesCleanupTest(unittest.TestCase):
             t.join(timeout=2.0)
             group.close_gdr.assert_called_once()
             self.assertEqual(events, ["confirmed", ("cmd", b"D")])
+
+    def _make_fake_owner_pair(self, dir_path: str, count: int, expect_drain: bool = True):
+        sock_paths = []
+        threads = []
+        events_by_rank = []
+        for rank in range(count):
+            sock_path = os.path.join(dir_path, f"owner_{rank}")
+            t, ev = self._start_fake_owner(sock_path, expect_drain=expect_drain)
+            sock_paths.append(sock_path)
+            threads.append(t)
+            events_by_rank.append(ev)
+        gpus = [
+            types.SimpleNamespace(
+                device=types.SimpleNamespace(index=rank),
+                data_ptr=lambda r=rank: 0x1000 + r * 0x100,
+                numel=lambda: 8,
+                element_size=lambda: 2,
+                _flexkv_gdr_view=(sock_paths[rank], f"mock{rank}", "fp", 4, 0x2000, 16, 1),
+            )
+            for rank in range(count)
+        ]
+        return gpus, threads, events_by_rank
+
+    def test_parallel_host_reg_runs_concurrently_and_serial_env_disables(self):
+        with tempfile.TemporaryDirectory() as d:
+            gpus, threads, events_by_rank = self._make_fake_owner_pair(d, 2, expect_drain=True)
+            barrier = threading.Barrier(2, timeout=2.0)
+            reg_calls = []
+            reg_lock = threading.Lock()
+
+            class ConcurrentSender:
+                def __init__(self, device, *args):
+                    self.device = device
+                    self.qpns = [7 + device]
+
+                def register_host(self, _host):
+                    with reg_lock:
+                        reg_calls.append((self.device, threading.get_ident()))
+                    barrier.wait()
+
+                def connect(self, _targets, _views):
+                    return None
+
+            self.pkg.c_ext.GdrSender = ConcurrentSender
+            group = types.SimpleNamespace(install_gdr_route=Mock(), close_gdr=Mock())
+            with patch.dict(os.environ, {"FLEXKV_GDR_PARALLEL_HOST_REG": "1"}, clear=False):
+                leases = local_gdr.attach_routes(group, [0, 1], gpus, [object()])
+            self.assertEqual(len(leases), 2)
+            self.assertEqual(len(reg_calls), 2)
+            self.assertNotEqual(reg_calls[0][1], reg_calls[1][1])
+            self.assertEqual(group.install_gdr_route.call_count, 2)
+            local_gdr.close_routes(group, leases)
+            for t in threads:
+                t.join(timeout=2.0)
+            for ev in events_by_rank:
+                self.assertEqual(ev, ["confirmed", ("cmd", b"D")])
+
+        # FLEXKV_GDR_PARALLEL_HOST_REG=0 forces serial registration on caller thread.
+        with tempfile.TemporaryDirectory() as d:
+            gpus, threads, events_by_rank = self._make_fake_owner_pair(d, 2, expect_drain=True)
+            main_tid = threading.get_ident()
+            seen_tids = []
+
+            class SerialSender:
+                def __init__(self, device, *args):
+                    self.qpns = [7 + device]
+
+                def register_host(self, _host):
+                    seen_tids.append(threading.get_ident())
+
+                def connect(self, _targets, _views):
+                    return None
+
+            self.pkg.c_ext.GdrSender = SerialSender
+            group = types.SimpleNamespace(install_gdr_route=Mock(), close_gdr=Mock())
+            with patch.dict(os.environ, {"FLEXKV_GDR_PARALLEL_HOST_REG": "0"}, clear=False):
+                leases = local_gdr.attach_routes(group, [0, 1], gpus, [object()])
+            self.assertEqual(seen_tids, [main_tid, main_tid])
+            local_gdr.close_routes(group, leases)
+            for t in threads:
+                t.join(timeout=2.0)
+
+    def test_parallel_host_reg_failure_drains_workers_without_installing_routes(self):
+        with tempfile.TemporaryDirectory() as d:
+            gpus, _threads, _events = self._make_fake_owner_pair(d, 2, expect_drain=False)
+            other_started = threading.Event()
+            other_finished = threading.Event()
+
+            class FailingSender:
+                def __init__(self, device, *args):
+                    self.device = device
+                    self.qpns = [7 + device]
+
+                def register_host(self, _host):
+                    if self.device == 0:
+                        self_ok = other_started.wait(timeout=2.0)
+                        assert self_ok
+                        raise RuntimeError("injected host MR error")
+                    other_started.set()
+                    time.sleep(0.05)
+                    other_finished.set()
+
+                def connect(self, _targets, _views):
+                    return None
+
+            self.pkg.c_ext.GdrSender = FailingSender
+            group = types.SimpleNamespace(install_gdr_route=Mock(), close_gdr=Mock())
+            with patch.dict(os.environ, {"FLEXKV_GDR_PARALLEL_HOST_REG": "1"}, clear=False):
+                with self.assertRaisesRegex(RuntimeError, "injected host MR error"):
+                    local_gdr.attach_routes(group, [0, 1], gpus, [object()])
+            self.assertTrue(other_finished.is_set())
+            group.install_gdr_route.assert_not_called()
+            group.close_gdr.assert_called_once()
 
 
 if __name__ == "__main__":

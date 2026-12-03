@@ -77,7 +77,10 @@ inline void bind(py::module_ &m, py::class_<RegionBatchGroup> &batch) {
       .def("register_host", [](PendingSender &sender, const torch::Tensor &tensor) {
         TORCH_CHECK(tensor.device().is_cpu() && tensor.is_contiguous(),
                     "GDR requires a contiguous Host pool");
-        sender.transport->register_host(tensor.data_ptr(), tensor.nbytes());
+        void *ptr = tensor.data_ptr();
+        const size_t nbytes = tensor.nbytes();
+        py::gil_scoped_release release;
+        sender.transport->register_host(ptr, nbytes);
       })
       .def("connect", [](PendingSender &sender, const std::vector<uint32_t> &targets,
                          const std::vector<std::tuple<uintptr_t, size_t, uint64_t, uint32_t>> &views) {

@@ -513,6 +513,45 @@ class MemfdSharedCpuPoolTest(unittest.TestCase):
             if os.path.exists(backing_path):
                 os.unlink(backing_path)
 
+    def test_memfd_flag_with_numa_spread_and_use_memfd_alias(self):
+        layout = self._layout(num_block=32)
+        with patch.dict(
+            os.environ,
+            {
+                numa.ENV_ENABLE_NUMA_SPREAD: "1",
+                "FLEXKV_CPU_SHARED_MEMFD": "1",
+                "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+            },
+            clear=False,
+        ), patch.object(
+            numa, "get_spread_nodes", return_value=(0, 1)
+        ), patch.object(
+            torch.UntypedStorage, "_new_shared_fd_cpu",
+            staticmethod(lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected _new_shared_fd_cpu"))),
+            create=True,
+        ):
+            sentinel_tensor = torch.empty(layout.get_total_elements(), dtype=torch.bfloat16)
+            sentinel_handle = alloc.MemfdTensorHandle("/proc/1/fd/99", layout.get_total_elements(), torch.bfloat16, 1024)
+            with patch.object(
+                alloc, "_alloc_memfd_cpu_tensor", return_value=(sentinel_tensor, sentinel_handle)
+            ) as mock_alloc:
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+            mock_alloc.assert_called_once()
+            self.assertIs(handle.data, sentinel_tensor)
+            self.assertIs(handle.worker_data, sentinel_handle)
+
+        # FLEXKV_CPU_POOL_USE_MEMFD serves as an alias when FLEXKV_CPU_SHARED_MEMFD is unset,
+        # and explicit FLEXKV_CPU_SHARED_MEMFD takes precedence.
+        with patch.dict(os.environ, {"FLEXKV_CPU_POOL_USE_MEMFD": "1"}, clear=False):
+            os.environ.pop("FLEXKV_CPU_SHARED_MEMFD", None)
+            self.assertTrue(alloc._shared_memfd_env_enabled())
+        with patch.dict(
+            os.environ,
+            {"FLEXKV_CPU_SHARED_MEMFD": "0", "FLEXKV_CPU_POOL_USE_MEMFD": "1"},
+            clear=False,
+        ):
+            self.assertFalse(alloc._shared_memfd_env_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,8 +39,11 @@ def _numa_block_bytes(layout: KVCacheLayout, dtype: torch.dtype) -> int:
 
 
 def _shared_memfd_env_enabled() -> bool:
-    """Return True when FLEXKV_CPU_SHARED_MEMFD=1 is explicitly enabled."""
-    value = os.getenv("FLEXKV_CPU_SHARED_MEMFD", "0").strip()
+    """Return True when FLEXKV_CPU_SHARED_MEMFD=1 (or alias FLEXKV_CPU_POOL_USE_MEMFD=1) is enabled."""
+    value = os.getenv("FLEXKV_CPU_SHARED_MEMFD")
+    if value is None:
+        value = os.getenv("FLEXKV_CPU_POOL_USE_MEMFD", "0")
+    value = value.strip()
     if value not in ("0", "1"):
         raise ValueError(
             f"FLEXKV_CPU_SHARED_MEMFD must be 0 or 1, got {value!r}"
@@ -231,7 +234,7 @@ def _alloc_numa_spread_cpu_tensor(
         regions = flexkv_numa.plan_cpu_pool_numa_regions(
             nbytes, _numa_block_bytes(layout, dtype), flexkv_numa.PAGE_SIZE, nodes)
         if regions:
-            if getattr(torch.UntypedStorage, "_new_shared_fd_cpu", None) is None:
+            if _shared_memfd_env_enabled() or getattr(torch.UntypedStorage, "_new_shared_fd_cpu", None) is None:
                 return _alloc_memfd_cpu_tensor(layout, dtype, regions)
 
             fd, _backend = _create_shmem_fd("flexkv_cpu_kv_pool")

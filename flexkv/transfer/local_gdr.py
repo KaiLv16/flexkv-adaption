@@ -7,6 +7,7 @@ import socket
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 _PROTOCOL = "flexkv-local-gdr-2"
 _TIMEOUT = 30
@@ -369,6 +370,26 @@ def import_views(handles, tensors):
         tensor._flexkv_gdr_view = getattr(handle, "local_gdr_view", None)
 
 
+def _host_reg_parallel_workers(num_ranks: int) -> int:
+    raw = os.environ.get("FLEXKV_GDR_PARALLEL_HOST_REG", "1").strip()
+    if raw == "":
+        raw = "1"
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLEXKV_GDR_PARALLEL_HOST_REG must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"FLEXKV_GDR_PARALLEL_HOST_REG must be >= 0, got {val}"
+        )
+    if num_ranks <= 1 or val == 0:
+        return 1
+    limit = 8 if val == 1 else val
+    return max(1, min(num_ranks, limit))
+
+
 def attach_routes(group, devices, tensors, host_tensors):
     from flexkv import c_ext
     from flexkv.common.debug import flexkv_logger
@@ -382,13 +403,15 @@ def attach_routes(group, devices, tensors, host_tensors):
     readbacks = int(os.environ.get("FLEXKV_GDR_READBACKS", "0"))
     if not 0 <= readbacks <= 16:
         raise ValueError("FLEXKV_GDR_READBACKS must be 0 (auto) or 1..16")
+    device_list = list(devices)
     host_list = list(host_tensors)
     t_total = time.monotonic()
-    total_host_reg_s = 0.0
-    num_ranks = 0
+    num_ranks = len(device_list)
+    reg_workers = _host_reg_parallel_workers(num_ranks) if host_list else 1
     try:
-        for rank, device in enumerate(devices):
-            num_ranks += 1
+        # Phase 1 (serial): validate GPU views and construct per-rank GdrSender.
+        pending_ranks = []
+        for rank, device in enumerate(device_list):
             views = {}
             identity = None
             for tensor in tensors:
@@ -417,11 +440,44 @@ def attach_routes(group, devices, tensors, host_tensors):
             eff_w_sge = getattr(sender, "write_sge_limit", 1)
             eff_r_sge = getattr(sender, "read_sge_limit", 1)
             eff_wr_api = int(bool(getattr(sender, "uses_wr_api", False)))
+            pending_ranks.append((
+                rank, device, path, nic, fingerprint, depth, views, sender,
+                eff_h2d_qps, eff_d2h_qps, eff_w_sge, eff_r_sge, eff_wr_api,
+            ))
+
+        # Phase 2 (parallelizable): register host MRs on independent per-rank PDs.
+        def _register_rank_hosts(sender_obj):
             t_reg = time.monotonic()
             for host in host_list:
-                sender.register_host(host)
-            host_reg_s = time.monotonic() - t_reg
-            total_host_reg_s += host_reg_s
+                sender_obj.register_host(host)
+            return time.monotonic() - t_reg
+
+        t_reg_wall = time.monotonic()
+        if reg_workers > 1 and pending_ranks:
+            host_reg_times = [0.0] * len(pending_ranks)
+            with ThreadPoolExecutor(max_workers=reg_workers) as pool:
+                futures = [
+                    pool.submit(_register_rank_hosts, item[7])
+                    for item in pending_ranks
+                ]
+                try:
+                    for idx, fut in enumerate(futures):
+                        host_reg_times[idx] = fut.result()
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+        else:
+            host_reg_times = [_register_rank_hosts(item[7]) for item in pending_ranks]
+        host_reg_wall_s = time.monotonic() - t_reg_wall if host_list else 0.0
+        host_reg_sum_s = sum(host_reg_times)
+
+        # Phase 3 (serial): owner UNIX socket handshake, QP connect, and route install.
+        for idx, (
+            rank, device, path, nic, fingerprint, depth, views, sender,
+            eff_h2d_qps, eff_d2h_qps, eff_w_sge, eff_r_sge, eff_wr_api,
+        ) in enumerate(pending_ranks):
+            host_reg_s = host_reg_times[idx]
             conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             leases.append(conn)
             conn.settimeout(_TIMEOUT)
@@ -451,8 +507,10 @@ def attach_routes(group, devices, tensors, host_tensors):
                 depth, eff_w_sge, eff_r_sge, eff_wr_api, host_reg_s,
             )
         flexkv_logger.info(
-            "Local GDR routes attached: ranks=%d hosts=%d host_reg=%.2fs total=%.2fs",
-            num_ranks, len(host_list), total_host_reg_s, time.monotonic() - t_total,
+            "Local GDR routes attached: ranks=%d hosts=%d host_reg=%.2fs "
+            "host_reg_sum=%.2fs parallel=%d total=%.2fs",
+            num_ranks, len(host_list), host_reg_wall_s,
+            host_reg_sum_s, reg_workers, time.monotonic() - t_total,
         )
     except BaseException:
         try:
