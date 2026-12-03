@@ -2,10 +2,11 @@ import ctypes
 import math
 import mmap
 import os
+import time
 import weakref
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
-from typing import Tuple, List, Union, Dict, Any, BinaryIO
+from typing import Tuple, List, Union, Dict, Any, BinaryIO, Optional
 try:
     from flexkv.c_ext import Pcfs
 except ImportError:
@@ -35,72 +36,153 @@ def _numa_block_bytes(layout: KVCacheLayout, dtype: torch.dtype) -> int:
     return stride if layout.layer_groups is not None else stride * dtype.itemsize
 
 
-def _alloc_numa_spread_cpu_tensor(layout: KVCacheLayout,
-                                  dtype: torch.dtype) -> "torch.Tensor | None":
-    """Allocate the CPU pool as shared memory split into one mbind-ed region
-    per NUMA node (see ``flexkv.common.numa``). Returns None to fall back to
-    the legacy allocation.
+def _shared_memfd_env_enabled() -> bool:
+    """Return True when FLEXKV_CPU_SHARED_MEMFD=1 is explicitly enabled."""
+    value = os.getenv("FLEXKV_CPU_SHARED_MEMFD", "0").strip()
+    if value not in ("0", "1"):
+        raise ValueError(
+            f"FLEXKV_CPU_SHARED_MEMFD must be 0 or 1, got {value!r}"
+        )
+    return value == "1"
 
-    Shared up front is also what the legacy path ends up with: passing a
-    private ``torch.empty`` tensor to a spawned worker makes torch copy it
-    into /dev/shm. Here there is no copy.
 
-    The pool is an empty memfd (shmem) whose per-region policy is set with
-    mbind *before* any page exists (shmem keeps that policy on the object),
-    then populated region by region with fallocate. ``_new_shared`` cannot be
-    used: it fallocates every page under the caller's task policy, and mbind
-    does not move existing pages. Populating here instead of leaving it to
-    first touch keeps the later cudaHostRegister / ibv_reg_mr as fast as the
-    legacy path (lazily faulting inside them measured ~3x slower).
-    """
-    nodes = flexkv_numa.get_spread_nodes()
-    if not nodes:
-        return None
+def _populate_memfd_single_thread(fd: int,
+                                  nbytes: int,
+                                  chunk_bytes: int = 1 << 30) -> float:
+    """Populate memfd pages upfront in a single thread; returns seconds."""
+    if os.getenv("FLEXKV_CPU_POOL_POPULATE_SHMEM", "1").strip() == "0":
+        return 0.0
+    if not hasattr(os, "posix_fallocate"):
+        return 0.0
+    t0 = time.monotonic()
+    off = 0
+    while off < nbytes:
+        n = min(chunk_bytes, nbytes - off)
+        os.posix_fallocate(fd, off, n)
+        off += n
+    return time.monotonic() - t0
+
+
+def _alloc_memfd_cpu_tensor(
+    layout: KVCacheLayout,
+    dtype: torch.dtype,
+    regions: List[Tuple[int, int, int]],
+) -> Tuple[Optional[torch.Tensor], Optional["MemfdTensorHandle"]]:
+    """Allocate a zero-copy shareable 4 KiB memfd CPU pool (single-threaded)."""
     num_elements = layout.get_total_elements()
     nbytes = num_elements * dtype.itemsize
-    regions = flexkv_numa.plan_cpu_pool_numa_regions(
-        nbytes, _numa_block_bytes(layout, dtype), flexkv_numa.PAGE_SIZE, nodes)
-    if not regions:
-        return None
-    if not hasattr(torch.UntypedStorage, "_new_shared_fd_cpu") or \
-            not hasattr(os, "memfd_create"):
-        flexkv_logger.warning(
-            "[NUMA] torch/os lack fd-backed shared storage; CPU pool is NOT "
-            "spread over NUMA nodes")
-        return None
+    if nbytes <= 0 or not hasattr(os, "memfd_create"):
+        return None, None
 
-    fd = os.memfd_create("flexkv_cpu_kv_pool", os.MFD_CLOEXEC)
+    fd = os.memfd_create("flexkv_cpu_kv_pool", getattr(os, "MFD_CLOEXEC", 1))
+    mm: Optional[mmap.mmap] = None
     try:
         os.ftruncate(fd, nbytes)
         mm = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED,
                        prot=mmap.PROT_READ | mmap.PROT_WRITE)
-        try:
+        numa_bound = False
+        if regions:
             tmp = (ctypes.c_char * 1).from_buffer(mm)
-            ok = flexkv_numa.bind_cpu_pool(
+            numa_bound = flexkv_numa.bind_cpu_pool(
                 ctypes.addressof(tmp), regions, nbytes, "CPUAllocator")
             del tmp
-        finally:
-            mm.close()
-        if not ok:
-            return None
-        populate_s = flexkv_numa.populate_shmem_fd(fd, regions, nbytes)
-        # torch dups the fd; it owns the mapping from here on.
-        storage = torch.UntypedStorage._new_shared_fd_cpu(fd, nbytes)
+        populate_s = _populate_memfd_single_thread(fd, nbytes)
+        tensor = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes).view(dtype)[:num_elements]
+        weakref.finalize(tensor, _cleanup_memfd_mmap, mm, fd)
+        mm = None
+        handle = MemfdTensorHandle(
+            path=f"/proc/{os.getpid()}/fd/{fd}",
+            num_elements=num_elements,
+            dtype=dtype,
+            nbytes=nbytes,
+        )
+        if numa_bound:
+            flexkv_logger.info(
+                f"[NUMA] CPU pool {nbytes / 1024**3:.2f} GB spread over nodes "
+                f"{[r[2] for r in regions]} via memfd (populated in {populate_s:.1f}s): "
+                f"{flexkv_numa.describe_cpu_pool_placement(tensor.data_ptr(), regions)}")
+        else:
+            flexkv_logger.info(
+                f"[CPUAllocator] zero-copy memfd CPU pool {nbytes / 1024**3:.2f} GB "
+                f"(populated in {populate_s:.1f}s)")
+        return tensor, handle
     except Exception as e:  # noqa: BLE001
+        if mm is not None:
+            with contextlib.suppress(Exception):
+                mm.close()
+        with contextlib.suppress(OSError):
+            os.close(fd)
         flexkv_logger.warning(
-            f"[NUMA] NUMA-spread CPU pool allocation failed ({e}); falling back "
-            "to the legacy (non-spread) allocation")
-        return None
-    finally:
-        os.close(fd)
-    base = storage.data_ptr()
-    tensor = torch.empty(0, dtype=torch.uint8).set_(storage, 0, (nbytes,), (1,))
-    tensor = tensor.view(dtype)
-    flexkv_logger.info(
-        f"[NUMA] CPU pool {nbytes / 1024**3:.2f} GB spread over nodes "
-        f"{list(nodes)} (populated in {populate_s:.1f}s): "
-        f"{flexkv_numa.describe_cpu_pool_placement(base, regions)}")
-    return tensor
+            f"[CPUAllocator] memfd shared CPU pool allocation failed ({e}); "
+            "falling back to legacy allocation")
+        return None, None
+
+
+def _alloc_numa_spread_cpu_tensor(
+    layout: KVCacheLayout,
+    dtype: torch.dtype,
+) -> Tuple[Optional[torch.Tensor], Optional["MemfdTensorHandle"]]:
+    """Allocate the CPU pool as shared memory, optionally spread across NUMA nodes.
+
+    Returns ``(tensor, worker_handle)`` or ``(None, None)`` to fall back to the
+    legacy allocation.
+    """
+    nodes = flexkv_numa.get_spread_nodes()
+    num_elements = layout.get_total_elements()
+    nbytes = num_elements * dtype.itemsize
+    if nbytes <= 0:
+        return None, None
+
+    if nodes:
+        regions = flexkv_numa.plan_cpu_pool_numa_regions(
+            nbytes, _numa_block_bytes(layout, dtype), flexkv_numa.PAGE_SIZE, nodes)
+        if regions:
+            if not hasattr(os, "memfd_create"):
+                flexkv_logger.warning(
+                    "[NUMA] os lacks memfd_create; CPU pool is NOT "
+                    "spread over NUMA nodes")
+                return None, None
+            if getattr(torch.UntypedStorage, "_new_shared_fd_cpu", None) is None:
+                return _alloc_memfd_cpu_tensor(layout, dtype, regions)
+
+            fd = os.memfd_create("flexkv_cpu_kv_pool", getattr(os, "MFD_CLOEXEC", 1))
+            try:
+                os.ftruncate(fd, nbytes)
+                mm = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED,
+                               prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                try:
+                    tmp = (ctypes.c_char * 1).from_buffer(mm)
+                    ok = flexkv_numa.bind_cpu_pool(
+                        ctypes.addressof(tmp), regions, nbytes, "CPUAllocator")
+                    del tmp
+                finally:
+                    mm.close()
+                if not ok:
+                    return None, None
+                populate_s = flexkv_numa.populate_shmem_fd(fd, regions, nbytes)
+                # torch dups the fd; it owns the mapping from here on.
+                storage = torch.UntypedStorage._new_shared_fd_cpu(fd, nbytes)
+            except Exception as e:  # noqa: BLE001
+                flexkv_logger.warning(
+                    f"[NUMA] NUMA-spread CPU pool allocation failed ({e}); falling back "
+                    "to the legacy (non-spread) allocation")
+                return None, None
+            finally:
+                os.close(fd)
+            base = storage.data_ptr()
+            tensor = torch.empty(0, dtype=torch.uint8).set_(storage, 0, (nbytes,), (1,))
+            tensor = tensor.view(dtype)
+            flexkv_logger.info(
+                f"[NUMA] CPU pool {nbytes / 1024**3:.2f} GB spread over nodes "
+                f"{list(nodes)} (populated in {populate_s:.1f}s): "
+                f"{flexkv_numa.describe_cpu_pool_placement(base, regions)}")
+            return tensor, None
+
+    if flexkv_numa.numa_spread_enabled() or _shared_memfd_env_enabled():
+        if hasattr(os, "memfd_create"):
+            return _alloc_memfd_cpu_tensor(layout, dtype, [])
+
+    return None, None
 
 
 class BaseStorageAllocator(ABC):
@@ -187,7 +269,7 @@ class CPUAllocator(BaseStorageAllocator):
         total_size = layout.get_total_elements()
         # although the kv layout may have multiple dimensions, we only have one-dim CPU tensor
         flexkv_logger.info(f"CPU allocate total_size: {dtype.itemsize * total_size/1024/1024/1024} GB")
-        physical_tensor = _alloc_numa_spread_cpu_tensor(layout, dtype)
+        physical_tensor, worker_data = _alloc_numa_spread_cpu_tensor(layout, dtype)
         if physical_tensor is None:
             physical_tensor = torch.empty(
                                 size=(total_size,),
@@ -195,11 +277,13 @@ class CPUAllocator(BaseStorageAllocator):
                                 device="cpu",
                                 pin_memory=False,
                             )
+            worker_data = None
         return StorageHandle(
             handle_type=AccessHandleType.TENSOR,
             data=physical_tensor,
             kv_layout=layout,
             dtype=dtype,
+            worker_data=worker_data,
         )
 
     @classmethod
@@ -424,11 +508,76 @@ def slot_store_pool_tensor(store: Any, kind: Any, dtype: torch.dtype,
     return tensor
 
 
+def _cleanup_memfd_mmap(mm: mmap.mmap, owner_fd: int) -> None:
+    try:
+        mm.close()
+    except BufferError:
+        pass
+    finally:
+        if owner_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(owner_fd)
+
+
+def _materialize_shareable_memfd_tensor(
+    path: str,
+    num_elements: int,
+    dtype: torch.dtype,
+    nbytes: int,
+) -> torch.Tensor:
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError as e:
+        raise RuntimeError(
+            f"Memfd: cannot reopen the owner's memfd through {path} ({e}); the "
+            "owning process must be alive and share this process's PID namespace"
+        ) from e
+    mm: Optional[mmap.mmap] = None
+    try:
+        mm = mmap.mmap(
+            fd,
+            nbytes,
+            flags=mmap.MAP_SHARED,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+    except Exception:
+        if mm is not None:
+            with contextlib.suppress(Exception):
+                mm.close()
+        raise
+    finally:
+        os.close(fd)
+    tensor = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes).view(dtype)[:num_elements]
+    weakref.finalize(tensor, _cleanup_memfd_mmap, mm, -1)
+    return tensor
+
+
+@dataclass(frozen=True)
+class MemfdTensorHandle:
+    """Worker-side handle for a shareable 4 KiB memfd CPU KV pool.
+
+    Unlike ``HugePageTensorHandle``, this is NOT backed by hugetlbfs padding so
+    external RDMA backends treat it as an exact-length 4 KiB pool.
+    """
+    path: str
+    num_elements: int
+    dtype: torch.dtype
+    nbytes: int
+
+    def get_tensor(self) -> torch.Tensor:
+        return _materialize_shareable_memfd_tensor(
+            path=self.path,
+            num_elements=self.num_elements,
+            dtype=self.dtype,
+            nbytes=self.nbytes,
+        )
+
+
 def materialize_worker_tensor(
-        data: Union[torch.Tensor, HugePageTensorHandle, SlotStoreTensorHandle]) -> torch.Tensor:
+        data: Union[torch.Tensor, HugePageTensorHandle, MemfdTensorHandle, SlotStoreTensorHandle]) -> torch.Tensor:
     if isinstance(data, torch.Tensor):
         return data
-    if isinstance(data, (HugePageTensorHandle, SlotStoreTensorHandle)):
+    if isinstance(data, (HugePageTensorHandle, MemfdTensorHandle, SlotStoreTensorHandle)):
         return data.get_tensor()
     raise TypeError(f"Unsupported worker tensor type: {type(data)}")
 

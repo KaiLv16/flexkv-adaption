@@ -1,0 +1,229 @@
+"""Unit tests for single-threaded zero-copy memfd shared CPU KV pool."""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import mmap
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import torch
+
+_orig_cdll = ctypes.CDLL
+try:
+    if sys.platform == "darwin":
+        class _DummyLib:
+            def __getattr__(self, _name):
+                return lambda *a, **kw: 0
+
+        def _darwin_cdll(name, *a, **kw):
+            if name == "libc.so.6":
+                return _orig_cdll(None, *a, **kw)
+            if isinstance(name, str) and name.startswith("libcudart.so"):
+                return _DummyLib()
+            return _orig_cdll(name, *a, **kw)
+
+        ctypes.CDLL = _darwin_cdll
+    from flexkv.common import numa
+    from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
+    from flexkv.storage import allocator as alloc
+finally:
+    ctypes.CDLL = _orig_cdll
+
+
+@contextmanager
+def _without_new_shared_fd_cpu():
+    cls = torch.UntypedStorage
+    in_dict = "_new_shared_fd_cpu" in cls.__dict__
+    saved = cls.__dict__.get("_new_shared_fd_cpu")
+    setattr(cls, "_new_shared_fd_cpu", None)
+    try:
+        yield
+    finally:
+        if in_dict:
+            setattr(cls, "_new_shared_fd_cpu", saved)
+        else:
+            delattr(cls, "_new_shared_fd_cpu")
+
+
+class MemfdSharedCpuPoolTest(unittest.TestCase):
+    def setUp(self):
+        numa.get_spread_nodes.cache_clear()
+
+    def tearDown(self):
+        numa.get_spread_nodes.cache_clear()
+
+    @staticmethod
+    def _layout(num_block: int = 16) -> KVCacheLayout:
+        return KVCacheLayout(
+            type=KVCacheLayoutType.BLOCKFIRST,
+            num_layer=2,
+            num_block=num_block,
+            tokens_per_block=16,
+            num_head=2,
+            head_size=64,
+        )
+
+    def test_memfd_handle_is_not_hugepage_handle(self):
+        self.assertFalse(issubclass(alloc.MemfdTensorHandle, alloc.HugePageTensorHandle))
+
+    def test_memfd_handle_zero_copy_roundtrip(self):
+        nbytes = 4096 * 4
+        with tempfile.NamedTemporaryFile() as tmp:
+            os.ftruncate(tmp.fileno(), nbytes)
+            mm_owner = mmap.mmap(
+                tmp.fileno(),
+                nbytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+            try:
+                owner_tensor = torch.frombuffer(
+                    mm_owner, dtype=torch.uint8, count=nbytes
+                ).view(torch.bfloat16)[: nbytes // 2]
+                handle = alloc.MemfdTensorHandle(
+                    path=tmp.name,
+                    num_elements=nbytes // 2,
+                    dtype=torch.bfloat16,
+                    nbytes=nbytes,
+                )
+                worker_tensor = alloc.materialize_worker_tensor(handle)
+                self.assertEqual(worker_tensor.numel(), nbytes // 2)
+                self.assertEqual(worker_tensor.dtype, torch.bfloat16)
+
+                # Mutate via owner mmap and verify zero-copy visibility in worker tensor.
+                mm_owner[0] = 0x5A
+                mm_owner[1] = 0xA5
+                u8 = worker_tensor.view(torch.uint8)
+                self.assertEqual(int(u8[0].item()), 0x5A)
+                self.assertEqual(int(u8[1].item()), 0xA5)
+                del u8
+                del worker_tensor
+                del owner_tensor
+                gc.collect()
+            finally:
+                mm_owner.close()
+
+    def test_default_cpu_allocator_keeps_legacy_path(self):
+        layout = self._layout()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(numa.ENV_ENABLE_NUMA_SPREAD, None)
+            os.environ.pop("FLEXKV_CPU_SHARED_MEMFD", None)
+            numa.get_spread_nodes.cache_clear()
+            with patch.object(
+                os,
+                "memfd_create",
+                side_effect=AssertionError("should not call memfd"),
+                create=True,
+            ):
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+        self.assertIsNone(handle.worker_data)
+        self.assertFalse(handle.data.is_shared())
+        self.assertEqual(handle.data.numel(), layout.get_total_elements())
+
+    def test_allocator_uses_zero_copy_memfd_without_new_shared_fd_cpu(self):
+        layout = self._layout(num_block=64)
+        nbytes = layout.get_total_elements() * torch.bfloat16.itemsize
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            backing_path = tmp.name
+        try:
+            os.unlink(backing_path)
+            created_fds = []
+
+            def fake_memfd_create(_name, _flags=0):
+                fd = os.open(backing_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                created_fds.append(fd)
+                return fd
+
+            populated = []
+            threads_started = []
+            orig_thread = threading.Thread
+
+            class ForbiddenThread(orig_thread):
+                def start(self):
+                    threads_started.append(self)
+                    raise AssertionError("CPUAllocator memfd allocation must be single-threaded")
+
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "1",
+                },
+                clear=False,
+            ), patch.object(numa, "get_spread_nodes", return_value=(0, 1)), patch.object(
+                numa, "bind_cpu_pool", return_value=True
+            ) as mock_bind, patch.object(
+                numa, "describe_cpu_pool_placement", return_value="[ok]"
+            ), patch.object(
+                os, "memfd_create", side_effect=fake_memfd_create, create=True
+            ), patch.object(
+                os,
+                "posix_fallocate",
+                side_effect=lambda fd, off, n: populated.append((off, n)),
+                create=True,
+            ), _without_new_shared_fd_cpu(), patch.object(
+                threading, "Thread", ForbiddenThread
+            ):
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+
+            self.assertEqual(threads_started, [])
+            self.assertTrue(created_fds)
+            self.assertIsInstance(handle.worker_data, alloc.MemfdTensorHandle)
+            self.assertIs(handle.get_worker_tensor(), handle.worker_data)
+            self.assertEqual(handle.worker_data.nbytes, nbytes)
+            self.assertEqual(handle.worker_data.path, f"/proc/{os.getpid()}/fd/{created_fds[0]}")
+            mock_bind.assert_called_once()
+            self.assertEqual(sum(length for _, length in populated), nbytes)
+            del handle
+            gc.collect()
+        finally:
+            if os.path.exists(backing_path):
+                os.unlink(backing_path)
+
+    def test_allocator_opt_in_shared_memfd_without_numa_spread(self):
+        layout = self._layout(num_block=16)
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            backing_path = tmp.name
+        try:
+            os.unlink(backing_path)
+
+            def fake_memfd_create(_name, _flags=0):
+                return os.open(backing_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "0",
+                    "FLEXKV_CPU_SHARED_MEMFD": "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), patch.object(
+                os, "memfd_create", side_effect=fake_memfd_create, create=True
+            ), patch.object(
+                os,
+                "posix_fallocate",
+                side_effect=AssertionError("should skip populate"),
+                create=True,
+            ):
+                numa.get_spread_nodes.cache_clear()
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+
+            self.assertIsInstance(handle.worker_data, alloc.MemfdTensorHandle)
+            self.assertEqual(handle.data.numel(), layout.get_total_elements())
+            del handle
+            gc.collect()
+        finally:
+            if os.path.exists(backing_path):
+                os.unlink(backing_path)
+
+
+if __name__ == "__main__":
+    unittest.main()
