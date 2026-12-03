@@ -6,9 +6,11 @@ import ctypes
 import gc
 import mmap
 import os
+import platform
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -35,6 +37,19 @@ try:
     from flexkv.storage import allocator as alloc
 finally:
     ctypes.CDLL = _orig_cdll
+
+
+@contextmanager
+def _without_os_attr(name: str):
+    had_attr = hasattr(os, name)
+    saved = getattr(os, name, None)
+    if had_attr:
+        delattr(os, name)
+    try:
+        yield
+    finally:
+        if had_attr:
+            setattr(os, name, saved)
 
 
 @contextmanager
@@ -223,6 +238,96 @@ class MemfdSharedCpuPoolTest(unittest.TestCase):
         finally:
             if os.path.exists(backing_path):
                 os.unlink(backing_path)
+
+    def test_create_shmem_fd_syscall_fallback_when_os_lacks_memfd_create(self):
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            backing_path = tmp.name
+        try:
+            real_fd = os.open(backing_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            calls = []
+
+            class FakeLibc:
+                class _Syscall:
+                    restype = None
+
+                    def __call__(self, nr, name_arg, flags_arg):
+                        calls.append((nr.value, name_arg.value, flags_arg.value))
+                        return real_fd
+
+                def __init__(self):
+                    self.syscall = self._Syscall()
+
+            with _without_os_attr("memfd_create"), patch.object(
+                sys, "platform", "linux"
+            ), patch.object(platform, "machine", return_value="x86_64"), patch.object(
+                ctypes, "CDLL", return_value=FakeLibc()
+            ):
+                fd, backend = alloc._create_shmem_fd("flexkv_cpu_kv_pool")
+
+            try:
+                self.assertEqual(fd, real_fd)
+                self.assertEqual(backend, "memfd_syscall")
+                self.assertEqual(calls, [(319, b"flexkv_cpu_kv_pool", alloc._MFD_CLOEXEC)])
+            finally:
+                os.close(fd)
+        finally:
+            if os.path.exists(backing_path):
+                os.unlink(backing_path)
+
+    def test_create_shmem_fd_unlinked_dev_shm_fallback(self):
+        layout = self._layout(num_block=32)
+        nbytes = layout.get_total_elements() * torch.bfloat16.itemsize
+        threads_started = []
+        orig_thread = threading.Thread
+
+        class ForbiddenThread(orig_thread):
+            def start(self):
+                threads_started.append(self)
+                raise AssertionError("unlinked /dev/shm fallback must be single-threaded")
+
+        class EnosysLibc:
+            class _Syscall:
+                restype = None
+
+                def __call__(self, *args):
+                    return -1
+
+            def __init__(self):
+                self.syscall = self._Syscall()
+
+        with tempfile.TemporaryDirectory() as shm_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    numa.ENV_ENABLE_NUMA_SPREAD: "1",
+                    "FLEXKV_CPU_POOL_POPULATE_SHMEM": "0",
+                },
+                clear=False,
+            ), _without_os_attr("memfd_create"), patch.object(
+                sys, "platform", "linux"
+            ), patch.object(platform, "machine", return_value="x86_64"), patch.object(
+                ctypes, "CDLL", return_value=EnosysLibc()
+            ), patch.object(
+                alloc, "_DEV_SHM_DIR", shm_dir
+            ), patch.object(
+                numa, "get_spread_nodes", return_value=(0, 1)
+            ), patch.object(
+                numa, "bind_cpu_pool", return_value=True
+            ) as mock_bind, patch.object(
+                numa, "describe_cpu_pool_placement", return_value="[ok]"
+            ), _without_new_shared_fd_cpu(), patch.object(
+                threading, "Thread", ForbiddenThread
+            ):
+                handle = alloc.CPUAllocator.allocate(layout, torch.bfloat16)
+
+            self.assertEqual(threads_started, [])
+            # Unlinked immediately on creation -> zero leftover files in shm_dir.
+            self.assertEqual(os.listdir(shm_dir), [])
+            self.assertIsInstance(handle.worker_data, alloc.MemfdTensorHandle)
+            self.assertEqual(handle.worker_data.nbytes, nbytes)
+            mock_bind.assert_called_once()
+            del handle
+            gc.collect()
 
 
 if __name__ == "__main__":

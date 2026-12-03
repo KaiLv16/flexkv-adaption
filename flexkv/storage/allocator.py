@@ -2,6 +2,8 @@ import ctypes
 import math
 import mmap
 import os
+import platform
+import sys
 import time
 import weakref
 from dataclasses import dataclass
@@ -46,19 +48,78 @@ def _shared_memfd_env_enabled() -> bool:
     return value == "1"
 
 
+_MEMFD_CREATE_SYSCALLS: Dict[str, int] = {
+    "x86_64": 319,
+    "amd64": 319,
+    "aarch64": 279,
+    "arm64": 279,
+}
+_MFD_CLOEXEC = 0x0001
+_DEV_SHM_DIR = "/dev/shm"
+
+
+def _create_shmem_fd(name: str) -> Tuple[int, str]:
+    """Create a closable anonymous shmem fd without requiring os.memfd_create."""
+    if hasattr(os, "memfd_create"):
+        fd = os.memfd_create(name, getattr(os, "MFD_CLOEXEC", _MFD_CLOEXEC))
+        return fd, "memfd"
+
+    if sys.platform.startswith("linux"):
+        nr = _MEMFD_CREATE_SYSCALLS.get(platform.machine().lower())
+        if nr is not None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            fd = libc.syscall(
+                ctypes.c_long(nr),
+                ctypes.c_char_p(name.encode("utf-8")),
+                ctypes.c_uint(_MFD_CLOEXEC),
+            )
+            if fd >= 0:
+                return int(fd), "memfd_syscall"
+
+    if os.path.isdir(_DEV_SHM_DIR):
+        shm_path = os.path.join(_DEV_SHM_DIR, f"{name}_{os.getpid()}_{time.monotonic_ns()}")
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(shm_path, flags, 0o600)
+        try:
+            os.unlink(shm_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        return fd, "dev_shm"
+
+    return -1, ""
+
+
 def _populate_memfd_single_thread(fd: int,
                                   nbytes: int,
                                   chunk_bytes: int = 1 << 30) -> float:
     """Populate memfd pages upfront in a single thread; returns seconds."""
     if os.getenv("FLEXKV_CPU_POOL_POPULATE_SHMEM", "1").strip() == "0":
         return 0.0
-    if not hasattr(os, "posix_fallocate"):
+    fallocate_fn = getattr(os, "posix_fallocate", None)
+    if fallocate_fn is None and sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        c_fallocate = getattr(libc, "posix_fallocate", None)
+        if c_fallocate is not None:
+            c_fallocate.restype = ctypes.c_int
+            c_fallocate.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_long]
+
+            def _c_fallocate(target_fd: int, offset: int, length: int) -> None:
+                rc = c_fallocate(target_fd, offset, length)
+                if rc != 0:
+                    raise OSError(rc, os.strerror(rc))
+
+            fallocate_fn = _c_fallocate
+
+    if fallocate_fn is None:
         return 0.0
     t0 = time.monotonic()
     off = 0
     while off < nbytes:
         n = min(chunk_bytes, nbytes - off)
-        os.posix_fallocate(fd, off, n)
+        fallocate_fn(fd, off, n)
         off += n
     return time.monotonic() - t0
 
@@ -68,13 +129,15 @@ def _alloc_memfd_cpu_tensor(
     dtype: torch.dtype,
     regions: List[Tuple[int, int, int]],
 ) -> Tuple[Optional[torch.Tensor], Optional["MemfdTensorHandle"]]:
-    """Allocate a zero-copy shareable 4 KiB memfd CPU pool (single-threaded)."""
+    """Allocate a zero-copy shareable 4 KiB shmem CPU pool (single-threaded)."""
     num_elements = layout.get_total_elements()
     nbytes = num_elements * dtype.itemsize
-    if nbytes <= 0 or not hasattr(os, "memfd_create"):
+    if nbytes <= 0:
         return None, None
 
-    fd = os.memfd_create("flexkv_cpu_kv_pool", getattr(os, "MFD_CLOEXEC", 1))
+    fd, backend = _create_shmem_fd("flexkv_cpu_kv_pool")
+    if fd < 0:
+        return None, None
     mm: Optional[mmap.mmap] = None
     try:
         os.ftruncate(fd, nbytes)
@@ -99,11 +162,11 @@ def _alloc_memfd_cpu_tensor(
         if numa_bound:
             flexkv_logger.info(
                 f"[NUMA] CPU pool {nbytes / 1024**3:.2f} GB spread over nodes "
-                f"{[r[2] for r in regions]} via memfd (populated in {populate_s:.1f}s): "
+                f"{[r[2] for r in regions]} via {backend} (populated in {populate_s:.1f}s): "
                 f"{flexkv_numa.describe_cpu_pool_placement(tensor.data_ptr(), regions)}")
         else:
             flexkv_logger.info(
-                f"[CPUAllocator] zero-copy memfd CPU pool {nbytes / 1024**3:.2f} GB "
+                f"[CPUAllocator] zero-copy {backend} CPU pool {nbytes / 1024**3:.2f} GB "
                 f"(populated in {populate_s:.1f}s)")
         return tensor, handle
     except Exception as e:  # noqa: BLE001
@@ -137,15 +200,15 @@ def _alloc_numa_spread_cpu_tensor(
         regions = flexkv_numa.plan_cpu_pool_numa_regions(
             nbytes, _numa_block_bytes(layout, dtype), flexkv_numa.PAGE_SIZE, nodes)
         if regions:
-            if not hasattr(os, "memfd_create"):
-                flexkv_logger.warning(
-                    "[NUMA] os lacks memfd_create; CPU pool is NOT "
-                    "spread over NUMA nodes")
-                return None, None
             if getattr(torch.UntypedStorage, "_new_shared_fd_cpu", None) is None:
                 return _alloc_memfd_cpu_tensor(layout, dtype, regions)
 
-            fd = os.memfd_create("flexkv_cpu_kv_pool", getattr(os, "MFD_CLOEXEC", 1))
+            fd, _backend = _create_shmem_fd("flexkv_cpu_kv_pool")
+            if fd < 0:
+                flexkv_logger.warning(
+                    "[NUMA] failed to create shared memory fd; CPU pool is NOT "
+                    "spread over NUMA nodes")
+                return None, None
             try:
                 os.ftruncate(fd, nbytes)
                 mm = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED,
@@ -159,7 +222,7 @@ def _alloc_numa_spread_cpu_tensor(
                     mm.close()
                 if not ok:
                     return None, None
-                populate_s = flexkv_numa.populate_shmem_fd(fd, regions, nbytes)
+                populate_s = _populate_memfd_single_thread(fd, nbytes)
                 # torch dups the fd; it owns the mapping from here on.
                 storage = torch.UntypedStorage._new_shared_fd_cpu(fd, nbytes)
             except Exception as e:  # noqa: BLE001
@@ -179,8 +242,7 @@ def _alloc_numa_spread_cpu_tensor(
             return tensor, None
 
     if flexkv_numa.numa_spread_enabled() or _shared_memfd_env_enabled():
-        if hasattr(os, "memfd_create"):
-            return _alloc_memfd_cpu_tensor(layout, dtype, [])
+        return _alloc_memfd_cpu_tensor(layout, dtype, [])
 
     return None, None
 
