@@ -107,6 +107,8 @@ static int wr_ex_posts = 0;
 static bool disable_qp_ex = false;
 static uint32_t blocked_qp = 0;
 static bool hold_cq = false, bad_sequence = false, cq_error = false;
+static uint64_t max_mr_size = uint64_t(1) << 30;
+static size_t fail_reg_mr_above = 0;
 static std::map<uint32_t, ibv_mr *> registrations;
 }
 
@@ -119,7 +121,7 @@ inline int ibv_close_device(ibv_context *ctx) { delete ctx; return 0; }
 inline ibv_pd *ibv_alloc_pd(ibv_context *) { return new ibv_pd; }
 inline int ibv_dealloc_pd(ibv_pd *pd) { delete pd; return 0; }
 inline int ibv_query_device(ibv_context *, ibv_device_attr *attr) {
-  *attr = {1u << 30, 64, 8, 4, 4, 2, fake::max_sge, fake::max_sge_rd};
+  *attr = {fake::max_mr_size, 64, 8, 4, 4, 2, fake::max_mr_size ? fake::max_sge : 0, fake::max_sge_rd};
   return 0;
 }
 inline int ibv_query_port(ibv_context *, int port, ibv_port_attr *attr) {
@@ -162,6 +164,10 @@ inline int ibv_modify_qp(ibv_qp *qp, ibv_qp_attr *attr, int) {
   return 0;
 }
 inline ibv_mr *ibv_reg_mr(ibv_pd *, void *base, size_t bytes, int) {
+  if (fake::fail_reg_mr_above > 0 && bytes > fake::fail_reg_mr_above) {
+    errno = ENOMEM;
+    return nullptr;
+  }
   const auto key = fake::next_key++;
   auto *mr = new ibv_mr{key, key, reinterpret_cast<uintptr_t>(base), bytes};
   fake::registrations.emplace(key, mr);

@@ -394,6 +394,80 @@ void check_multi_sge_and_decoupled_qps() {
   assert(fake::live_qps == 0);
 }
 
+void check_host_mr_chunking_and_fallback() {
+  fake::max_mr_size = uint64_t(64) << 30;
+  fake::fail_reg_mr_above = 0;
+  unsetenv("FLEXKV_GDR_HOST_MR_CHUNK_GB");
+
+  void *dummy_host = reinterpret_cast<void *>(uintptr_t(0x100000000ULL));
+  const size_t total_32g = size_t(32ULL) << 30;
+
+  // 1) Default 16 GiB cap on 32 GiB -> 2 MRs of 16 GiB each
+  {
+    Transport owner(0, false, "mock", "", 4, 0, 1);
+    fake::registrations.clear();
+    Transport sender(0, true, owner.nic(), owner.endpoint(), 4, 2, 1);
+    const size_t base_mrs = fake::registrations.size();  // includes scratch_mr
+    sender.register_host(dummy_host, total_32g);
+    assert(fake::registrations.size() - base_mrs == 2);
+  }
+
+  // 2) Explicit 1 GiB cap -> 32 MRs of 1 GiB each
+  assert(setenv("FLEXKV_GDR_HOST_MR_CHUNK_GB", "1", 1) == 0);
+  {
+    Transport owner(0, false, "mock", "", 4, 0, 1);
+    fake::registrations.clear();
+    Transport sender(0, true, owner.nic(), owner.endpoint(), 4, 2, 1);
+    const size_t base_mrs = fake::registrations.size();
+    sender.register_host(dummy_host, total_32g);
+    assert(fake::registrations.size() - base_mrs == 32);
+  }
+
+  // 3) Uncapped (0) -> bounded solely by NIC max_mr_size (64 GiB) -> 1 MR
+  assert(setenv("FLEXKV_GDR_HOST_MR_CHUNK_GB", "0", 1) == 0);
+  {
+    Transport owner(0, false, "mock", "", 4, 0, 1);
+    fake::registrations.clear();
+    Transport sender(0, true, owner.nic(), owner.endpoint(), 4, 2, 1);
+    const size_t base_mrs = fake::registrations.size();
+    sender.register_host(dummy_host, total_32g);
+    assert(fake::registrations.size() - base_mrs == 1);
+  }
+
+  // 4) Automatic halving fallback when ibv_reg_mr rejects > 4 GiB:
+  //    16 GiB -> 8 GiB -> 4 GiB => 8 MRs of 4 GiB each
+  unsetenv("FLEXKV_GDR_HOST_MR_CHUNK_GB");
+  fake::fail_reg_mr_above = size_t(4ULL) << 30;
+  {
+    Transport owner(0, false, "mock", "", 4, 0, 1);
+    fake::registrations.clear();
+    Transport sender(0, true, owner.nic(), owner.endpoint(), 4, 2, 1);
+    const size_t base_mrs = fake::registrations.size();
+    sender.register_host(dummy_host, total_32g);
+    assert(fake::registrations.size() - base_mrs == 8);
+  }
+  fake::fail_reg_mr_above = 0;
+
+  // 5) Invalid FLEXKV_GDR_HOST_MR_CHUNK_GB value is rejected explicitly
+  assert(setenv("FLEXKV_GDR_HOST_MR_CHUNK_GB", "abc", 1) == 0);
+  {
+    Transport owner(0, false, "mock", "", 4, 0, 1);
+    Transport sender(0, true, owner.nic(), owner.endpoint(), 4, 2, 1);
+    bool rejected = false;
+    try {
+      sender.register_host(dummy_host, size_t(4096));
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+
+  unsetenv("FLEXKV_GDR_HOST_MR_CHUNK_GB");
+  fake::max_mr_size = uint64_t(1) << 30;
+  fake::fail_reg_mr_above = 0;
+  assert(fake::live_qps == 0);
+}
+
 int main(int argc, char **argv) {
   check_watchdog();
   const std::string fault = argc > 1 ? argv[1] : "";
@@ -401,5 +475,6 @@ int main(int argc, char **argv) {
   if (fault.empty()) {
     check_parallel_queues();
     check_multi_sge_and_decoupled_qps();
+    check_host_mr_chunking_and_fallback();
   }
 }

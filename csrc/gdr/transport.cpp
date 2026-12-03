@@ -63,6 +63,34 @@ PageWindow verbs_page_window(void *p,size_t bytes) {
   return {reinterpret_cast<void *>(aligned),static_cast<size_t>(aligned_end-aligned)};
 }
 
+uint64_t host_mr_chunk_cap_bytes() {
+  const char *env = std::getenv("FLEXKV_GDR_HOST_MR_CHUNK_GB");
+  if (!env || *env == '\0') {
+    return uint64_t(16) << 30;
+  }
+  for (const char *ch = env; *ch != '\0'; ++ch) {
+    if (!std::isdigit(static_cast<unsigned char>(*ch))) {
+      throw std::invalid_argument(
+          "GDR: FLEXKV_GDR_HOST_MR_CHUNK_GB must be a non-negative integer");
+    }
+  }
+  errno = 0;
+  char *endptr = nullptr;
+  const unsigned long long gb = std::strtoull(env, &endptr, 10);
+  if (errno == ERANGE || endptr == env || *endptr != '\0') {
+    throw std::invalid_argument(
+        "GDR: FLEXKV_GDR_HOST_MR_CHUNK_GB out of range");
+  }
+  if (gb == 0) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  const uint64_t max_gb = std::numeric_limits<uint64_t>::max() >> 30;
+  if (gb > max_gb) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return static_cast<uint64_t>(gb) << 30;
+}
+
 int active_port(ibv_context *ctx, int requested, ibv_port_attr &port) {
   ibv_device_attr device{};
   if (ibv_query_device(ctx, &device) != 0 || requested > device.phys_port_cnt)
@@ -600,12 +628,32 @@ void Transport::register_host(void *base, size_t bytes) {
   if (cover(e.hosts, base, bytes)) return;
   const long page = sysconf(_SC_PAGESIZE);
   require(page > 0, "cannot determine Host page size");
-  const size_t chunk = std::min(e.max_mr_size, uint64_t(1) << 30) / page * page;
+  const uint64_t page_u64 = static_cast<uint64_t>(page);
+  const uint64_t cap = host_mr_chunk_cap_bytes();
+  const uint64_t min_fb_u64 =
+      std::min(e.max_mr_size, uint64_t(1) << 30) / page_u64 * page_u64;
+  const uint64_t chunk_u64 =
+      std::min(e.max_mr_size, cap) / page_u64 * page_u64;
+  const uint64_t size_t_cap =
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  const size_t min_fallback =
+      static_cast<size_t>(std::min(min_fb_u64, size_t_cap));
+  const uint64_t effective_u64 = chunk_u64 ? chunk_u64 : min_fb_u64;
+  size_t chunk = static_cast<size_t>(std::min(effective_u64, size_t_cap));
   require(chunk > 0, "NIC cannot register one Host page");
   auto *ptr = static_cast<unsigned char *>(base);
   while (bytes) {
-    const auto length = std::min(chunk, bytes);
+    size_t length = std::min(chunk, bytes);
     auto *mr = ibv_reg_mr(e.pd, ptr, length, IBV_ACCESS_LOCAL_WRITE);
+    while (!mr && length > min_fallback && min_fallback > 0) {
+      const size_t halved =
+          (length / 2) / static_cast<size_t>(page) * static_cast<size_t>(page);
+      const size_t next_chunk = std::max(min_fallback, halved);
+      if (next_chunk >= length) break;
+      chunk = next_chunk;
+      length = std::min(chunk, bytes);
+      mr = ibv_reg_mr(e.pd, ptr, length, IBV_ACCESS_LOCAL_WRITE);
+    }
     require(mr, "host MR registration failed; check pinned allocation and memlock");
     try { e.hosts.push_back({ptr, length, mr, 0}); }
     catch (...) { ibv_dereg_mr(mr); throw; }

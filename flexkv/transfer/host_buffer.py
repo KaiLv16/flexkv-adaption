@@ -108,28 +108,36 @@ def cudaHostRegister(tensor: torch.Tensor) -> None:
         with _registered_ranges_lock:
             _registered_ranges[ptr_base] = (total_size, chunk_size, api)
 
+    t0 = time.monotonic()
+    calls = 0
     if chunk_size == 0 or total_size <= chunk_size:
+        calls = 1
         ret = cudart.cudaHostRegister(
             ctypes.c_void_p(ptr_base), ctypes.c_size_t(total_size), ctypes.c_uint(flags)
         )
         if ret != 0:
             raise RuntimeError(f"cudaHostRegister failed with error code {ret}")
-        record_registration()
-        return
-
-    for offset in range(0, total_size, chunk_size):
-        size = min(chunk_size, total_size - offset)
-        ret = cudart.cudaHostRegister(
-            ctypes.c_void_p(ptr_base + offset), ctypes.c_size_t(size), ctypes.c_uint(flags)
-        )
-        if ret != 0:
-            # Roll back already-registered chunks so we don't leak registrations.
-            for done in range(0, offset, chunk_size):
-                cudart.cudaHostUnregister(ctypes.c_void_p(ptr_base + done))
-            raise RuntimeError(
-                f"cudaHostRegister failed at offset={offset} bytes with error code {ret}"
+    else:
+        for offset in range(0, total_size, chunk_size):
+            size = min(chunk_size, total_size - offset)
+            ret = cudart.cudaHostRegister(
+                ctypes.c_void_p(ptr_base + offset), ctypes.c_size_t(size), ctypes.c_uint(flags)
             )
+            if ret != 0:
+                # Roll back already-registered chunks so we don't leak registrations.
+                for done in range(0, offset, chunk_size):
+                    cudart.cudaHostUnregister(ctypes.c_void_p(ptr_base + done))
+                raise RuntimeError(
+                    f"cudaHostRegister failed at offset={offset} bytes with error code {ret}"
+                )
+            calls += 1
     record_registration()
+    if total_size >= (1 << 30):
+        flexkv_logger.info(
+            f"[host_buffer] cudaHostRegister done: size={total_size / (1024 ** 3):.3f} GiB "
+            f"chunk={(chunk_size or total_size) / (1024 ** 3):.2f} GiB "
+            f"calls={calls} elapsed={time.monotonic() - t0:.2f}s"
+        )
 
 
 def cudaHostUnregister(tensor: torch.Tensor) -> None:
