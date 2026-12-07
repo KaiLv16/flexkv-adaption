@@ -11,11 +11,15 @@ or a positive integer block count).
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from enum import Enum
+from functools import wraps
 import logging
 import os
+import threading
 import time
 import types
+from typing import Optional
 
 import numpy as np
 
@@ -28,6 +32,7 @@ class _DefaultScatterChannel(Enum):
 
 
 _UNSET_SENTINEL = object()
+_EARLY_SUBMITTING = object()
 _TERMINAL_STATUSES = {"success", "failed", "cancelled", "not_found", "timeout"}
 
 
@@ -208,19 +213,239 @@ def _reconcile_window_blocks(self, now=None) -> int:
     return recomputed
 
 
-def _can_admit(self, blocks: int) -> bool:
+def _cancel_tasks_quiet(self, task_ids) -> None:
+    valid = [int(t) for t in task_ids if int(t) >= 0]
+    if valid and self.kv_manager is not None:
+        try:
+            self.kv_manager.cancel(valid)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[FlexKV] early prefetch cancel failed: %s", exc)
+
+
+def _early_sweep_locked(self, now_mono: float, ttl_s: Optional[float] = None) -> list[int]:
+    expired = [
+        k for k, e in self._early_prefetches.items()
+        if e["state"] == "ready"
+        and now_mono - e["created_mono"] >= (
+            float(e.get("ttl_s", 30.0))
+            if ttl_s is None
+            else min(float(ttl_s), float(e.get("ttl_s", float(ttl_s))))
+        )
+    ]
+    to_cancel = []
+    for k in expired:
+        e = self._early_prefetches.pop(k)
+        self._early_reserved_blocks = max(0, self._early_reserved_blocks - e["blocks"])
+        if e["task_id"] >= 0:
+            to_cancel.append(e["task_id"])
+    return to_cancel
+
+
+def _sweep_expired_early(self, now_mono: Optional[float] = None) -> None:
+    if not getattr(self, "_early_prefetches", None):
+        return
+    ts = time.monotonic() if now_mono is None else now_mono
+    with self._early_prefetch_lock:
+        to_cancel = _early_sweep_locked(self, ts)
+    if to_cancel:
+        _cancel_tasks_quiet(self, to_cancel)
+
+
+def _early_submit(self, req_key: str, token_ids, *, namespace=None, max_pending: int = 64, ttl_s: float = 30.0) -> int:
     if (
-        self._prefetch_max_inflight > 0
-        and len(self._ongoing_prefetches) >= self._prefetch_max_inflight
+        not self._prefetch_enabled or getattr(self, "_chunked_prefetch", False)
+        or not self._sync_ctx.is_sync_leader or self.kv_manager is None or not req_key
     ):
-        return False
-    if self._prefetch_max_blocks <= 0:
-        return True
-    active = self._window_active_blocks_sum
-    return active == 0 or (active + int(blocks) <= self._prefetch_max_blocks)
+        return -1
+    ids = np.asarray(token_ids, dtype=np.int64)
+    if ids.ndim != 1 or len(ids) == 0:
+        return -1
+    page = max(1, int(getattr(self, "page_size", 64) or 64))
+    blocks = max(1, (len(ids) + page - 1) // page)
+    resolved_ns = self._cache_namespace(namespace)
+    now_mono = time.monotonic()
+    entry = None
+    with self._early_prefetch_lock:
+        to_cancel = _early_sweep_locked(self, now_mono, ttl_s)
+        fg_count, fg_blocks = _foreground_credits(self)
+        active = self._window_active_blocks_sum + self._early_reserved_blocks + fg_blocks
+        can_reserve = (
+            req_key not in self._early_prefetches
+            and req_key not in self._foreground_reservations
+            and len(self._early_prefetches) < max(1, int(max_pending))
+            and not self._staged_prefetches
+            and (self._prefetch_max_inflight <= 0
+                 or len(self._ongoing_prefetches) + len(self._early_prefetches)
+                 + fg_count < self._prefetch_max_inflight)
+            and (self._prefetch_max_blocks <= 0 or active == 0 or active + blocks <= self._prefetch_max_blocks)
+        )
+        if can_reserve:
+            entry = {"state": "submitting", "event": threading.Event(), "cancelled": False, "task_id": -1, "planned_tokens": 0, "blocks": blocks, "namespace": resolved_ns, "ids": ids, "created_mono": now_mono, "ttl_s": float(ttl_s)}
+            self._early_prefetches[req_key] = entry
+            self._early_reserved_blocks += blocks
+    if to_cancel:
+        _cancel_tasks_quiet(self, to_cancel)
+    if entry is None:
+        return -1
+
+    tid, planned = -1, 0
+    try:
+        res = self.kv_manager.prefetch_async(token_ids=ids, namespace=resolved_ns, swa_aware=self._swa_kv_pool is not None)
+        tid = int(res[0]) if isinstance(res, tuple) else int(res)
+        planned = int(res[1]) if isinstance(res, tuple) and len(res) > 1 else 0
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[FlexKV] early prefetch_async failed: %s", exc)
+
+    cancel_submitted = False
+    with self._early_prefetch_lock:
+        if entry["cancelled"] or tid < 0:
+            if self._early_prefetches.get(req_key) is entry:
+                self._early_prefetches.pop(req_key, None)
+                self._early_reserved_blocks = max(0, self._early_reserved_blocks - blocks)
+            cancel_submitted = entry["cancelled"] and tid >= 0
+        else:
+            entry.update(state="ready", task_id=tid, planned_tokens=planned, created_mono=time.monotonic())
+        entry["event"].set()
+    if cancel_submitted:
+        _cancel_tasks_quiet(self, [tid])
+        return -1
+    return tid
 
 
-def _launch_on_leader(self, token_ids, count: int, namespace):
+def _early_adopt(self, req_key: str, ids: np.ndarray, namespace, ttl_s: float = 30.0, *, wait_s: float = 0.5):
+    if not req_key or not self._sync_ctx.is_sync_leader or self.kv_manager is None:
+        return None
+    resolved_ns = self._cache_namespace(namespace)
+    wait_ev = None
+    entry = None
+    still_submitting = False
+    with self._early_prefetch_lock:
+        to_cancel = _early_sweep_locked(self, time.monotonic(), ttl_s)
+        cand = self._early_prefetches.get(req_key)
+        if cand is not None and cand["state"] == "submitting":
+            wait_ev = cand["event"]
+            if wait_s <= 0:
+                still_submitting = True
+        elif cand is not None and cand["state"] == "ready":
+            entry = self._early_prefetches.pop(req_key)
+            self._early_reserved_blocks = max(0, self._early_reserved_blocks - entry["blocks"])
+    if wait_ev is not None and wait_s > 0:
+        wait_ev.wait(timeout=wait_s)
+        with self._early_prefetch_lock:
+            to_cancel.extend(_early_sweep_locked(self, time.monotonic(), ttl_s))
+            cand = self._early_prefetches.get(req_key)
+            if cand is not None and cand["state"] == "ready":
+                entry = self._early_prefetches.pop(req_key)
+                self._early_reserved_blocks = max(0, self._early_reserved_blocks - entry["blocks"])
+            elif cand is not None and cand["state"] == "submitting":
+                # Leave the in-flight background submission as the sole owner so a
+                # late completion cannot duplicate the request or overwrite indexes.
+                still_submitting = True
+    if to_cancel:
+        _cancel_tasks_quiet(self, to_cancel)
+    if still_submitting:
+        return _EARLY_SUBMITTING
+    if entry is None:
+        return None
+    if entry["task_id"] >= 0 and entry["namespace"] == resolved_ns and np.array_equal(entry["ids"], ids):
+        return int(entry["task_id"]), int(entry["planned_tokens"]), ""
+    _cancel_tasks_quiet(self, [entry["task_id"]])
+    return None
+
+
+def _early_cancel(self, req_key: Optional[str] = None, *, abort_all: bool = False) -> int:
+    to_cancel, cancelled = [], 0
+    with self._early_prefetch_lock:
+        keys = list(self._early_prefetches) if abort_all else ([req_key] if req_key in self._early_prefetches else [])
+        for k in keys:
+            e = self._early_prefetches.pop(k)
+            self._early_reserved_blocks = max(0, self._early_reserved_blocks - e["blocks"])
+            if e["state"] == "submitting":
+                e["cancelled"] = True
+            elif e["task_id"] >= 0:
+                to_cancel.append(e["task_id"])
+            cancelled += 1
+    if to_cancel:
+        _cancel_tasks_quiet(self, to_cancel)
+    return cancelled
+
+
+def _foreground_credits(self) -> tuple[int, int]:
+    """Additional foreground credits, with already-reserved early work counted once."""
+    early = self._early_prefetches
+    count = blocks = 0
+    for req_key, size in self._foreground_reservations.items():
+        entry = early.get(req_key)
+        if entry is None:
+            count += 1
+            blocks += size
+        else:
+            blocks += max(0, size - entry["blocks"])
+    return count, blocks
+
+
+def _with_foreground_reservations(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with ExitStack() as reservations:
+            def reserve(req_key, blocks, *, allow_new=True, active_blocks=None, inflight=None):
+                admitted = False
+                with self._early_prefetch_lock:
+                    to_cancel = _early_sweep_locked(self, time.monotonic())
+                    if req_key not in self._foreground_reservations:
+                        early = self._early_prefetches.get(req_key)
+                        if early is not None or allow_new:
+                            fg_count, fg_blocks = _foreground_credits(self)
+                            cur_inflight = (
+                                len(self._ongoing_prefetches) if inflight is None else inflight
+                            )
+                            inflight_ok = (
+                                early is not None
+                                or self._prefetch_max_inflight <= 0
+                                or cur_inflight + len(self._early_prefetches) + fg_count
+                                < self._prefetch_max_inflight
+                            )
+                            if inflight_ok:
+                                cur_active = (
+                                    self._window_active_blocks_sum
+                                    if active_blocks is None
+                                    else active_blocks
+                                )
+                                active = cur_active + self._early_reserved_blocks + fg_blocks
+                                added = blocks if early is None else max(0, blocks - early["blocks"])
+                                other_active = active - (early["blocks"] if early is not None else 0)
+                                blocks_ok = (
+                                    not added
+                                    or other_active <= 0
+                                    or self._prefetch_max_blocks <= 0
+                                    or active + added <= self._prefetch_max_blocks
+                                )
+                                if blocks_ok:
+                                    self._foreground_reservations[req_key] = blocks
+                                    admitted = True
+                if to_cancel:
+                    _cancel_tasks_quiet(self, to_cancel)
+                if not admitted:
+                    return None
+
+                reserved = True
+
+                def release():
+                    nonlocal reserved
+                    with self._early_prefetch_lock:
+                        if reserved:
+                            del self._foreground_reservations[req_key]
+                            reserved = False
+
+                reservations.callback(release)
+                return release
+
+            return method(self, *args, **kwargs, _reserve=reserve)
+
+    return wrapped
+
+
+def _launch_on_leader(self, token_ids, count: int, namespace, req_key: Optional[str] = None, *, wait_early_s: float = 0.5):
     try:
         ids = np.asarray(
             token_ids() if callable(token_ids) else token_ids,
@@ -228,8 +453,16 @@ def _launch_on_leader(self, token_ids, count: int, namespace):
         )
         if ids.ndim != 1 or len(ids) != count:
             if len(ids) == 0:
+                if req_key:
+                    _early_cancel(self, req_key=req_key)
                 return -1, 0, ""
             raise ValueError("prefetch token count differs from logical KV units")
+        if req_key:
+            adopted = _early_adopt(self, req_key, ids, namespace, wait_s=wait_early_s)
+            if adopted is _EARLY_SUBMITTING:
+                return _EARLY_SUBMITTING
+            if adopted is not None:
+                return adopted
         prefetch_result = self.kv_manager.prefetch_async(
             token_ids=ids,
             namespace=self._cache_namespace(namespace),
@@ -262,6 +495,7 @@ def _unpack_batch_item(item):
     return rid, token_ids, count, sglang_req_id, namespace
 
 
+@_with_foreground_reservations
 def _windowed_prefetch_async(
     self,
     rid: str,
@@ -272,6 +506,7 @@ def _windowed_prefetch_async(
     candidate_start_token: int = 0,
     token_count=None,
     _exchange=None,
+    _reserve,
 ) -> int:
     del candidate_start_token
     if not self._prefetch_enabled or not rid:
@@ -305,10 +540,21 @@ def _windowed_prefetch_async(
             if now - self._window_last_reconcile_mono >= self._window_reconcile_interval_s:
                 _reconcile_window_blocks(self, now=now)
                 payload["reconcile"] = True
-        if not self._staged_prefetches and _can_admit(self, blocks):
-            task_id, planned_tokens, err = _launch_on_leader(
-                self, token_ids, count, namespace
+        release = _reserve(req_key, blocks, allow_new=not self._staged_prefetches)
+        launch_res = (
+            _launch_on_leader(
+                self, token_ids, count, namespace, req_key=req_key
             )
+            if release is not None
+            else None
+        )
+        if launch_res is _EARLY_SUBMITTING:
+            release()
+            launch_res = None
+        if launch_res is not None:
+            task_id, planned_tokens, err = launch_res
+            if task_id < 0:
+                release()
             payload["task_id"] = task_id
             payload["planned_tokens"] = planned_tokens
             payload["error"] = err
@@ -360,7 +606,8 @@ def _windowed_prefetch_async(
     return task_id
 
 
-def _windowed_prefetch_batch_async(self, items):
+@_with_foreground_reservations
+def _windowed_prefetch_batch_async(self, items, *, _reserve):
     if not self._prefetch_enabled or not items:
         return [-1] * len(items)
     if len(items) == 1:
@@ -414,29 +661,28 @@ def _windowed_prefetch_batch_async(self, items):
             if now - self._window_last_reconcile_mono >= self._window_reconcile_interval_s:
                 _reconcile_window_blocks(self, now=now)
                 payload["reconcile"] = True
-        sim_ongoing = len(self._ongoing_prefetches)
-        sim_active_blocks = self._window_active_blocks_sum
         sim_staged = len(self._staged_prefetches)
-
+        launched = 0
         for idx, rid, token_ids, req_key, namespace, count, blocks, _ctx in pending:
-            can_launch = sim_staged == 0 and (
-                self._prefetch_max_inflight <= 0
-                or sim_ongoing < self._prefetch_max_inflight
+            release = _reserve(req_key, blocks, allow_new=sim_staged == 0)
+            launch_res = (
+                _launch_on_leader(
+                    self, token_ids, count, namespace, req_key=req_key
+                )
+                if release is not None
+                else None
             )
-            if can_launch and self._prefetch_max_blocks > 0:
-                can_launch = (
-                    sim_active_blocks == 0
-                    or sim_active_blocks + blocks <= self._prefetch_max_blocks
-                )
-            if can_launch:
-                task_id, planned_tokens, err = _launch_on_leader(
-                    self, token_ids, count, namespace
-                )
+            if launch_res is _EARLY_SUBMITTING:
+                release()
+                launch_res = None
+            if launch_res is not None:
+                task_id, planned_tokens, err = launch_res
                 payload["entries"].append((rid, task_id, planned_tokens, False, err))
                 if task_id >= 0:
-                    sim_ongoing += 1
-                    sim_active_blocks += blocks
-            elif sim_ongoing + sim_staged < self._prefetch_max_staged:
+                    launched += 1
+                else:
+                    release()
+            elif len(self._ongoing_prefetches) + launched + sim_staged < self._prefetch_max_staged:
                 self._window_next_virtual_id += 1
                 payload["entries"].append(
                     (rid, self._window_next_virtual_id, 0, True, "")
@@ -588,8 +834,9 @@ def _apply_promoted_entry(self, s_rid: str, task_id: int, planned_tokens: int, e
             )
 
 
+@_with_foreground_reservations
 def _windowed_check_prefetch_progress(
-    self, rid: str, *, _exchange=None, _results=None
+    self, rid: str, *, _exchange=None, _results=None, _reserve
 ) -> bool:
     if not self._prefetch_enabled:
         return True
@@ -654,6 +901,7 @@ def _windowed_check_prefetch_progress(
         }
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             now = time.monotonic()
+            _sweep_expired_early(self, now)
             if (
                 self._prefetch_max_blocks > 0
                 and now - self._window_last_reconcile_mono
@@ -666,19 +914,35 @@ def _windowed_check_prefetch_progress(
             evicted = _collect_evictions_on_leader(self, now, sim_unconsumed, sim_held, set())
             payload["evicted_unconsumed"] = evicted
 
-            staged = self._staged_prefetches[head_rid]
-            can_launch = (
-                self._prefetch_max_inflight <= 0
-                or len(self._ongoing_prefetches) < self._prefetch_max_inflight
-            )
-            if can_launch and self._prefetch_max_blocks > 0:
-                active = sum(sim_held.values())
-                can_launch = active == 0 or active + staged.blocks <= self._prefetch_max_blocks
-            if can_launch:
-                tid, planned, err = _launch_on_leader(
-                    self, staged.token_ids, staged.count, staged.namespace
+            fifo_blocked = False
+            active_blocks = sum(sim_held.values())
+            for s_rid, staged in self._staged_prefetches.items():
+                release = _reserve(
+                    staged.req_key,
+                    staged.blocks,
+                    allow_new=not fifo_blocked,
+                    active_blocks=active_blocks,
                 )
-                payload["promoted"] = (head_rid, tid, planned, err)
+                if release is None:
+                    fifo_blocked = True
+                    continue
+                launch_res = _launch_on_leader(
+                    self,
+                    staged.token_ids,
+                    staged.count,
+                    staged.namespace,
+                    req_key=staged.req_key,
+                    wait_early_s=0.0,
+                )
+                if launch_res is _EARLY_SUBMITTING:
+                    release()
+                    fifo_blocked = True
+                    continue
+                tid, planned, err = launch_res
+                if tid < 0:
+                    release()
+                payload["promoted"] = (s_rid, tid, planned, err)
+                break
 
         if self._prefetch_max_blocks > 0:
             self._window_consumed_since_poll = False
@@ -700,7 +964,8 @@ def _windowed_check_prefetch_progress(
     return True
 
 
-def _windowed_poll_prefetch_batch(self, rids):
+@_with_foreground_reservations
+def _windowed_poll_prefetch_batch(self, rids, *, _reserve):
     if not rids:
         return []
     if not self._prefetch_enabled:
@@ -723,6 +988,7 @@ def _windowed_poll_prefetch_batch(self, rids):
     }
     if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
         now = time.monotonic()
+        _sweep_expired_early(self, now)
         if (
             self._prefetch_max_blocks > 0
             and now - self._window_last_reconcile_mono
@@ -769,23 +1035,36 @@ def _windowed_poll_prefetch_batch(self, rids):
             )
 
         remaining_ongoing = len(self._ongoing_prefetches) - len(finished_rids)
+        fifo_blocked = False
+        active_blocks = sum(sim_held.values())
         for s_rid, staged in self._staged_prefetches.items():
-            if self._prefetch_max_inflight > 0 and remaining_ongoing >= self._prefetch_max_inflight:
-                break
-            if self._prefetch_max_blocks > 0:
-                active_blk = sum(sim_held.values())
-                if active_blk > 0 and active_blk + staged.blocks > self._prefetch_max_blocks:
-                    break
-            tid, planned, err = _launch_on_leader(
-                self, staged.token_ids, staged.count, staged.namespace
+            release = _reserve(
+                staged.req_key,
+                staged.blocks,
+                allow_new=not fifo_blocked,
+                active_blocks=active_blocks,
+                inflight=remaining_ongoing,
             )
+            if release is None:
+                fifo_blocked = True
+                continue
+            launch_res = _launch_on_leader(
+                self,
+                staged.token_ids,
+                staged.count,
+                staged.namespace,
+                req_key=staged.req_key,
+                wait_early_s=0.0,
+            )
+            if launch_res is _EARLY_SUBMITTING:
+                release()
+                fifo_blocked = True
+                continue
+            tid, planned, err = launch_res
             payload["promoted"].append((s_rid, tid, planned, err))
-            if tid >= 0:
-                remaining_ongoing += 1
-                if self._prefetch_max_blocks > 0:
-                    sim_held[s_rid] = staged.blocks
-            else:
-                break
+            if tid < 0:
+                release()
+                fifo_blocked = True
 
     if self._prefetch_max_blocks > 0:
         self._window_consumed_since_poll = False
@@ -811,8 +1090,10 @@ def _windowed_poll_prefetch_batch(self, rids):
 
 
 def _windowed_cancel_prefetch(self, rid: str) -> None:
+    req_key = self._window_rid_to_req_key.get(rid)
     _release_window_rid(self, rid)
     staged = self._staged_prefetches.pop(rid, None)
+    _early_cancel(self, req_key=req_key or (staged.req_key if staged else rid))
     if staged is not None:
         self._prefetch_loaded_tokens.pop(rid, None)
         self._log_cache_op(
@@ -824,6 +1105,7 @@ def _windowed_cancel_prefetch(self, rid: str) -> None:
 
 
 def _windowed_reset(self) -> None:
+    _early_cancel(self, abort_all=True)
     for staged in list(self._staged_prefetches.values()):
         self._log_cache_op(
             staged.context, "complete", "cancelled", reason="connector_reset"
@@ -915,6 +1197,12 @@ def install_prefetch_window(
     )
     connector.cancel_prefetch = types.MethodType(_windowed_cancel_prefetch, connector)
     connector.reset = types.MethodType(_windowed_reset, connector)
+    connector._early_prefetch_lock = threading.Lock()
+    connector._early_prefetches = {}
+    connector._early_reserved_blocks = 0
+    connector._foreground_reservations = {}
+    connector.try_submit_early_prefetch = types.MethodType(_early_submit, connector)
+    connector.cancel_early_prefetch = types.MethodType(_early_cancel, connector)
 
     if connector._prefetch_max_blocks > 0:
         orig_lookup_kv = getattr(connector, "lookup_kv", None)
