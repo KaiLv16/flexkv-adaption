@@ -1,5 +1,6 @@
 """CPU task ownership regressions; no DMA or worker process is launched."""
 
+from threading import RLock
 from types import SimpleNamespace as NS
 from collections import OrderedDict
 from unittest.mock import Mock, patch
@@ -43,6 +44,8 @@ def engine_with_task(status=TaskStatus.RUNNING, kind=TaskType.GET, request_retur
     engine._finalize_prefetch_return_mask = Mock()
     engine.tracer = Mock()
     engine.cache_engine = Mock()
+    engine.cache_engine._cache_tree_lock = RLock()
+    engine.cache_engine.inflight_lockfree_matches = 0
     return engine, task, plan
 
 

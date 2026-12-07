@@ -254,6 +254,15 @@ class MooncakeStoreConfig:
         )
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if raw in ("0", "1"):
+        return raw == "1"
+    raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -844,6 +853,9 @@ class MooncakeStoreCacheEngine:
 
     # Special sentinel returned in matched_pos so the GET path can branch.
     MATCHED_POS = "global"
+    # Backend capability: match() only queries external key-addressed storage
+    # without mutating local radix state, so GET may release _cache_tree_lock.
+    stateless_remote_match: bool = True
 
     def __init__(
         self,
@@ -876,9 +888,13 @@ class MooncakeStoreCacheEngine:
         self.mooncake_store_client = MooncakeStoreClient(
             mooncake_store_config, query_only=True
         )
+        self.stateless_remote_match = _parse_bool_env(
+            "FLEXKV_LOCKFREE_REMOTE_MATCH", True
+        )
 
         flexkv_logger.info(
-            f"[MooncakeStoreCacheEngine] swa_enabled={self._swa_enabled}"
+            f"[MooncakeStoreCacheEngine] swa_enabled={self._swa_enabled}, "
+            f"stateless_remote_match={self.stateless_remote_match}"
         )
 
     @property

@@ -18,7 +18,7 @@ import threading
 import time
 from functools import partial, wraps
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable
+from typing import Any, List, Tuple, Optional, Dict, Callable
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -489,6 +489,7 @@ class CacheEngineAccel:
         return num_freed
 
     def reset(self) -> None:
+        self._reset_epoch = int(getattr(self, "_reset_epoch", 0)) + 1
         self.index.reset()
         self.mempool.reset()
         # The tree reset bulk-deletes all nodes (their SWA slots are not
@@ -792,6 +793,7 @@ class CacheEngine:
         return num_freed
 
     def reset(self) -> None:
+        self._reset_epoch = int(getattr(self, "_reset_epoch", 0)) + 1
         self.index.reset()
         self.mempool.reset()
         if self.swa_pool is not None:
@@ -1149,8 +1151,17 @@ class GlobalCacheEngine:
         if self.remote_cache_engine and self.cache_config.enable_3rd_remote:
             self.remote_cache_engine.start()
 
+    @property
+    def inflight_lockfree_matches(self) -> int:
+        return int(getattr(self, "_inflight_lockfree_matches", 0))
+
     @_synchronized_cache_tree
     def reset(self) -> None:
+        if self.inflight_lockfree_matches > 0:
+            raise RuntimeError(
+                "reset requires drained lock-free remote matches; "
+                f"{self.inflight_lockfree_matches} in flight"
+            )
         if self.cpu_cache_engine:
             self.cpu_cache_engine.reset()
         if self.ssd_cache_engine:
@@ -1171,7 +1182,15 @@ class GlobalCacheEngine:
                     engine.mempool.num_free_blocks
                 )
 
-    @_synchronized_cache_tree
+    @staticmethod
+    def _with_ignore_remote(strategy: CacheStrategy) -> CacheStrategy:
+        return CacheStrategy(
+            ignore_gpu=bool(getattr(strategy, "ignore_gpu", False)),
+            ignore_ssd=bool(getattr(strategy, "ignore_ssd", False)),
+            ignore_remote=True,
+            ignore_gds=bool(getattr(strategy, "ignore_gds", False)),
+        )
+
     def get(self,
             request_id: int,
             token_ids: np.ndarray,
@@ -1194,6 +1213,154 @@ class GlobalCacheEngine:
         temp_cache_strategy = resolve_get_cache_strategy(
             self.use_mooncake_store_backend, temp_cache_strategy)
 
+        remote_engine = getattr(self, "remote_cache_engine", None)
+        if (self.cache_config.enable_remote
+                and not temp_cache_strategy.ignore_remote
+                and remote_engine is not None
+                and bool(getattr(remote_engine, "stateless_remote_match", False))
+                and not getattr(self, "enable_kv_sharing", False)):
+            return self._get_with_lockfree_remote_match(
+                request_id=request_id,
+                sequence_meta=sequence_meta,
+                block_start_idx=block_start_idx,
+                block_end_idx=block_end_idx,
+                gpu_block_ids=gpu_block_ids,
+                token_mask=token_mask,
+                temp_cache_strategy=temp_cache_strategy,
+                dp_client_id=dp_client_id,
+                remote_engine=remote_engine,
+                swa_aware=swa_aware,
+            )
+
+        with self._cache_tree_lock:
+            return self._get_locked(
+                request_id=request_id,
+                sequence_meta=sequence_meta,
+                block_start_idx=block_start_idx,
+                block_end_idx=block_end_idx,
+                gpu_block_ids=gpu_block_ids,
+                token_mask=token_mask,
+                temp_cache_strategy=temp_cache_strategy,
+                dp_client_id=dp_client_id,
+                swa_aware=swa_aware,
+            )
+
+    def _get_with_lockfree_remote_match(self,
+                                        request_id: int,
+                                        sequence_meta: SequenceMeta,
+                                        block_start_idx: int,
+                                        block_end_idx: int,
+                                        gpu_block_ids: np.ndarray,
+                                        token_mask: np.ndarray,
+                                        temp_cache_strategy: CacheStrategy,
+                                        dp_client_id: int,
+                                        remote_engine: Any,
+                                        swa_aware: bool) \
+                                             -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
+        """Run stateless remote.match() outside ``_cache_tree_lock`` safely.
+
+        Step 1 matches local CPU/SSD under lock, pins any matched prefix nodes,
+        and registers an inflight marker for reset draining. Step 2 executes the
+        remote query unlocked. Step 3 re-acquires the lock, re-matches local
+        tiers (checking for unexpected prefix shrinkage), and builds the plan.
+        """
+        pinned_nodes: List[Tuple[Any, Any, int]] = []
+        counted_inflight = False
+        try:
+            with self._cache_tree_lock:
+                local_strategy = self._with_ignore_remote(temp_cache_strategy)
+                match_fn = (
+                    self.match_cpu_ssd_remote_accel
+                    if self.index_accel else self.match_cpu_ssd_remote
+                )
+                cpu_res, ssd_res, empty_remote_res = match_fn(sequence_meta, local_strategy)
+                local_blocks = max(
+                    cpu_res.num_matched_blocks,
+                    ssd_res.num_matched_blocks,
+                )
+                if not swa_aware and local_blocks >= block_end_idx:
+                    return self._get_locked(
+                        request_id=request_id,
+                        sequence_meta=sequence_meta,
+                        block_start_idx=block_start_idx,
+                        block_end_idx=block_end_idx,
+                        gpu_block_ids=gpu_block_ids,
+                        token_mask=token_mask,
+                        temp_cache_strategy=temp_cache_strategy,
+                        dp_client_id=dp_client_id,
+                        swa_aware=swa_aware,
+                        precomputed_remote_match=empty_remote_res,
+                        precomputed_remote_start=block_end_idx,
+                    )
+                queried_start = (
+                    0 if (swa_aware or not self.use_mooncake_store_backend)
+                    else local_blocks
+                )
+                cpu_engine = getattr(self, "cpu_cache_engine", None)
+                ssd_engine = getattr(self, "ssd_cache_engine", None)
+                if (cpu_res.num_matched_blocks > 0
+                        and cpu_res.last_node is not None
+                        and cpu_engine is not None):
+                    cpu_epoch = int(getattr(cpu_engine, "_reset_epoch", 0))
+                    cpu_engine.lock_node(cpu_res.last_node)
+                    pinned_nodes.append((cpu_engine, cpu_res.last_node, cpu_epoch))
+                if (ssd_res.num_matched_blocks > 0
+                        and ssd_res.last_node is not None
+                        and ssd_engine is not None):
+                    ssd_epoch = int(getattr(ssd_engine, "_reset_epoch", 0))
+                    ssd_engine.lock_node(ssd_res.last_node)
+                    pinned_nodes.append((ssd_engine, ssd_res.last_node, ssd_epoch))
+                self._inflight_lockfree_matches = self.inflight_lockfree_matches + 1
+                counted_inflight = True
+
+            if queried_start > 0:
+                remote_res = remote_engine.match(
+                    sequence_meta, start_block=queried_start
+                )
+            else:
+                remote_res = remote_engine.match(sequence_meta)
+
+            with self._cache_tree_lock:
+                return self._get_locked(
+                    request_id=request_id,
+                    sequence_meta=sequence_meta,
+                    block_start_idx=block_start_idx,
+                    block_end_idx=block_end_idx,
+                    gpu_block_ids=gpu_block_ids,
+                    token_mask=token_mask,
+                    temp_cache_strategy=temp_cache_strategy,
+                    dp_client_id=dp_client_id,
+                    swa_aware=swa_aware,
+                    precomputed_remote_match=remote_res,
+                    precomputed_remote_start=queried_start,
+                )
+        finally:
+            if pinned_nodes or counted_inflight:
+                with self._cache_tree_lock:
+                    for engine, node, pinned_epoch in pinned_nodes:
+                        # C++ CRadixTreeIndex::reset() frees all nodes outright; skip
+                        # unlocking pointers created prior to a tier reset.
+                        if int(getattr(engine, "_reset_epoch", 0)) == pinned_epoch:
+                            engine.unlock(node)
+                    if counted_inflight:
+                        self._inflight_lockfree_matches = max(
+                            0, self.inflight_lockfree_matches - 1
+                        )
+
+    def _get_locked(self,
+                    request_id: int,
+                    sequence_meta: SequenceMeta,
+                    block_start_idx: int,
+                    block_end_idx: int,
+                    gpu_block_ids: np.ndarray,
+                    token_mask: np.ndarray,
+                    temp_cache_strategy: CacheStrategy,
+                    dp_client_id: int,
+                    swa_aware: bool = False,
+                    precomputed_remote_match: Any = None,
+                    precomputed_remote_start: Optional[int] = None) \
+                         -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
+        """Execute GET planning while holding ``self._cache_tree_lock``."""
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
             # CPU/SSD planning can still include peer CPU/SSD sources.
             plan = self._get_impl_cpu_ssd(
@@ -1217,6 +1384,8 @@ class GlobalCacheEngine:
                 temp_cache_strategy,
                 dp_client_id,
                 swa_aware=swa_aware,
+                precomputed_remote_match=precomputed_remote_match,
+                precomputed_remote_start=precomputed_remote_start,
             )
 
         transfer_graph, task_end_op_id = add_virtual_op_for_multiple_finished_ops(
@@ -1479,7 +1648,9 @@ class GlobalCacheEngine:
             gpu_block_ids: np.ndarray,
             temp_cache_strategy: CacheStrategy,
             dp_client_id: int,
-            swa_aware: bool = False) \
+            swa_aware: bool = False,
+            precomputed_remote_match: Any = None,
+            precomputed_remote_start: Optional[int] = None) \
                  -> GetTransferPlan:
         """Plan a GET with the REMOTE tier eligible alongside CPU/SSD.
 
@@ -1500,8 +1671,23 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
         assert self.remote_cache_engine is not None
         match = self.match_cpu_ssd_remote_accel if self.index_accel else self.match_cpu_ssd_remote
-        if self.use_mooncake_store_backend and not enable_gpu and not swa_aware:
-            local_strategy = replace(temp_cache_strategy, ignore_remote=True)
+        if precomputed_remote_match is not None:
+            local_strategy = self._with_ignore_remote(temp_cache_strategy)
+            cpu_matched_result, ssd_matched_result, empty_remote_res = match(
+                sequence_meta, local_strategy
+            )
+            local_blocks = max(
+                cpu_matched_result.num_matched_blocks,
+                ssd_matched_result.num_matched_blocks,
+            )
+            if (precomputed_remote_start is not None
+                    and precomputed_remote_start > 0
+                    and local_blocks < precomputed_remote_start):
+                remote_matched_result = empty_remote_res
+            else:
+                remote_matched_result = precomputed_remote_match
+        elif self.use_mooncake_store_backend and not enable_gpu and not swa_aware:
+            local_strategy = self._with_ignore_remote(temp_cache_strategy)
             cpu_matched_result, ssd_matched_result, remote_matched_result = match(
                 sequence_meta, local_strategy
             )

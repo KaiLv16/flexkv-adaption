@@ -476,6 +476,22 @@ class KVTaskManager:
                             namespace: Optional[List[str]] = None,
                             swa_aware: bool = False,
                             ) -> None:
+        # Keep the plan visible to reset until ownership passes to self.tasks.
+        # The tree lock is only needed to enter and leave the planning scope.
+        with self.cache_engine._cache_tree_lock:
+            self._prefetch_task_plans = getattr(self, "_prefetch_task_plans", 0) + 1
+        try:
+            self._create_prefetch_task(task_id, token_ids, dp_client_id, namespace, swa_aware)
+        finally:
+            with self.cache_engine._cache_tree_lock:
+                self._prefetch_task_plans -= 1
+
+    def _create_prefetch_task(self,
+                              task_id: int,
+                              token_ids: np.ndarray,
+                              dp_client_id: int,
+                              namespace: Optional[List[str]],
+                              swa_aware: bool) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
         fake_slot_mapping = np.zeros_like(token_ids)
@@ -1789,7 +1805,20 @@ class KVTaskEngine(KVTaskManager):
             self._cancel_task(task_id)
 
     def _clear_cpu_cache(self) -> None:
-        self.cache_engine.cpu_cache_engine.reset()
+        with self.cache_engine._cache_tree_lock:
+            self._require_drained_for_reset()
+            self.cache_engine.cpu_cache_engine.reset()
+
+    def _require_drained_for_reset(self) -> None:
+        ongoing = sum(1 for task in list(self.tasks.values()) if not task.is_completed())
+        inflight_plans = self.cache_engine.inflight_lockfree_matches
+        prefetch_plans = getattr(self, "_prefetch_task_plans", 0)
+        if ongoing or inflight_plans or prefetch_plans:
+            raise RuntimeError(
+                "reset_cache requires drained transfers; "
+                f"{ongoing} task(s) active, {inflight_plans} lock-free match(es) inflight, "
+                f"{prefetch_plans} prefetch task(s) being planned"
+            )
 
     @on_runtime
     def reset_cache(self) -> None:
@@ -1807,6 +1836,12 @@ class KVTaskEngine(KVTaskManager):
         check, so a retry after the first call makes progress rather than
         racing newly admitted sessions.
         """
+        # Planning admission and the drain check must be serialized with
+        # invalidation, including the handoff from a plan to its task record.
+        with self.cache_engine._cache_tree_lock:
+            self._reset_cache_locked()
+
+    def _reset_cache_locked(self) -> None:
         coordinator = getattr(self, "_prefetch", None)
         if coordinator is not None:
             coordinator.stop_all("reset")
@@ -1821,9 +1856,7 @@ class KVTaskEngine(KVTaskManager):
             import uuid
             coordinator.epoch = uuid.uuid4().hex
             coordinator.accepting = True
-        ongoing = sum(1 for t in list(self.tasks.values()) if not t.is_completed())
-        if ongoing:
-            raise RuntimeError(f"reset_cache requires drained transfers; {ongoing} task(s) active")
+        self._require_drained_for_reset()
 
         prefetch_jobs = getattr(self, "prefetch_jobs", {})
         for task_id, job in list(prefetch_jobs.items()):
