@@ -1,9 +1,7 @@
-"""Standalone tests for FLEXKV_L3_PREFETCH_MAX_BLOCKS and MAX_INFLIGHT gating."""
+"""Standalone tests for single-threaded FLEXKV_L3_PREFETCH_MAX_BLOCKS / MAX_INFLIGHT and lookahead warmup."""
 
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 from pathlib import Path
-from threading import Event
 import sys
 import time
 from types import SimpleNamespace
@@ -46,6 +44,28 @@ class _DummyConnector:
             scatter=MagicMock(),
         )
         self.kv_manager = MagicMock()
+        self.cancelled_tids = set()
+        self.sticky_cancel_tids = set()
+
+        def _default_cancel(tids):
+            for tid in tids:
+                self.cancelled_tids.add(int(tid))
+
+        def _default_try_wait(task_ids=()):
+            rv = self.kv_manager.try_wait.return_value
+            out = dict(rv) if isinstance(rv, dict) else {}
+            for tid in task_ids:
+                tid_i = int(tid)
+                if (
+                    tid_i not in out
+                    and tid_i in self.cancelled_tids
+                    and tid_i not in self.sticky_cancel_tids
+                ):
+                    out[tid_i] = SimpleNamespace(status="not_found", return_mask=None)
+            return out
+
+        self.kv_manager.cancel.side_effect = _default_cancel
+        self.kv_manager.try_wait.side_effect = _default_try_wait
         self.logged_ops = []
         self.lookup_calls = []
         self.lookup_batch_calls = []
@@ -125,7 +145,6 @@ class TestPrefetchWindowParsers(unittest.TestCase):
         self.assertEqual(pw.parse_prefetch_max_inflight("12", 16), 12)
         self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", 16), 16)
         self.assertEqual(pw.parse_prefetch_max_inflight("MAX_RUNNING_REQUESTS", 24), 24)
-        # Missing / invalid max_running_requests falls back safely to default 64.
         self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", None), 64)
         self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", 0), 64)
         with self.assertRaises(ValueError):
@@ -135,48 +154,11 @@ class TestPrefetchWindowParsers(unittest.TestCase):
 
 
 class TestPrefetchWindowGating(unittest.TestCase):
-    def test_early_prefetch_cannot_reuse_foreground_credits(self):
-        for batched in (False, True):
-            with self.subTest(batched=batched):
-                connector = _DummyConnector()
-                entered, resume = Event(), Event()
-                tokens = np.arange(4 * connector.page_size, dtype=np.int64)
-
-                def prefetch(**kwargs):
-                    entered.set()
-                    self.assertTrue(resume.wait(3))
-                    return 10, len(kwargs["token_ids"])
-
-                connector.kv_manager.prefetch_async.side_effect = prefetch
-                pw.install_prefetch_window(connector, max_blocks=4, max_inflight=1)
-
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    if batched:
-                        future = pool.submit(connector.prefetch_batch_async, [
-                            ("foreground", tokens, "req-1", None),
-                            ("staged", tokens, "req-2", None),
-                        ])
-                    else:
-                        future = pool.submit(connector.prefetch_async, "foreground", tokens)
-                    try:
-                        self.assertTrue(entered.wait(3))
-                        self.assertEqual(
-                            connector.try_submit_early_prefetch("early", tokens), -1
-                        )
-                    finally:
-                        resume.set()
-                    result = future.result(3)
-                self.assertEqual(result[0] if batched else result, 10)
-                self.assertEqual(connector.kv_manager.prefetch_async.call_count, 1)
-                self.assertEqual(connector._window_active_blocks_sum, 4)
-                self.assertFalse(connector._foreground_reservations)
-
     def test_inflight_staging_and_fifo_promotion_batch(self):
         c = _DummyConnector()
         c.kv_manager.prefetch_async.side_effect = [(10, 128), (11, 128), (12, 128), (13, 128)]
         inflight, blocks = pw.install_prefetch_window(c, max_blocks=0, max_inflight=2)
         self.assertEqual((inflight, blocks), (2, 0))
-        # When max_blocks == 0, lookup_kv is untouched.
         self.assertNotIn("lookup_kv", c.__dict__)
         self.assertNotIn("lookup_kv_batch", c.__dict__)
 
@@ -192,7 +174,6 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(len(c._ongoing_prefetches), 2)
         self.assertEqual(list(c._staged_prefetches), ["k2", "k3"])
 
-        # Complete k0; poll_prefetch_batch should settle k0 and promote k2 in FIFO order.
         c.kv_manager.try_wait.return_value = {
             10: SimpleNamespace(status="success", return_mask=np.ones(128, dtype=np.bool_)),
         }
@@ -202,7 +183,6 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(set(c._ongoing_prefetches), {"k1", "k2"})
         self.assertEqual(list(c._staged_prefetches), ["k3"])
 
-        # Staged cancel drops k3 without calling kv_manager.cancel.
         c.cancel_prefetch("k3")
         self.assertEqual(c._staged_prefetches, {})
         c.kv_manager.cancel.assert_not_called()
@@ -215,7 +195,6 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertIn("lookup_kv", c.__dict__)
         self.assertIn("lookup_kv_batch", c.__dict__)
 
-        # k0 (4 blks) + k1 (4 blks) fill the 8-block window; k2 (4 blks) must stage.
         t0 = c.prefetch_async("k0", np.arange(256, dtype=np.int64), sglang_req_id="r0")
         t1 = c.prefetch_async("k1", np.arange(256, dtype=np.int64), sglang_req_id="r1")
         t2 = c.prefetch_async("k2", np.arange(256, dtype=np.int64), sglang_req_id="r2")
@@ -223,25 +202,21 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertGreaterEqual(t2, 1_000_000_000)
         self.assertEqual(c._window_active_blocks_sum, 8)
 
-        # k0 completes -> still holds 4 unconsumed blocks until lookup_kv releases r0.
         c.kv_manager.try_wait.return_value = {
             1: SimpleNamespace(status="success", return_mask=np.ones(256, dtype=np.bool_)),
         }
         self.assertTrue(c.check_prefetch_progress("k0"))
-        self.assertIn("k0", c._window_unconsumed_rids)
+        self.assertIn("k0", c._prefetch_window._unconsumed)
         self.assertEqual(c._window_active_blocks_sum, 8)
-        # k2 still blocked because r0 has not been consumed yet and k1 is still ongoing.
         self.assertFalse(c.check_prefetch_progress("k2"))
         self.assertIn("k2", c._staged_prefetches)
 
-        # lookup_kv for r0 releases k0's 4 blocks, unblocking k2 on next poll.
         c.lookup_kv([1, 2], None, rid="k0", sglang_req_id="r0")
         self.assertEqual(c._window_active_blocks_sum, 4)
         self.assertFalse(c.check_prefetch_progress("k2"))
         self.assertIn("k2", c._ongoing_prefetches)
         self.assertEqual(c._window_active_blocks_sum, 8)
 
-        # Verify oversized single request is admitted when active == 0.
         c.reset()
         self.assertEqual(c._window_active_blocks_sum, 0)
         self.assertEqual(c.reset_calls, 1)
@@ -257,12 +232,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
         pw.install_prefetch_window(leader, max_blocks=8, max_inflight=4)
         pw.install_prefetch_window(follower, max_blocks=8, max_inflight=4)
 
-        def sync_scatter(obj, channel=None):
-            return obj
+        leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
 
-        leader._sync_ctx.scatter.side_effect = sync_scatter
-
-        # Launch k0 (6 blks), stage k1 (6 blks).
         tid0 = leader.prefetch_async("k0", np.arange(384, dtype=np.int64), sglang_req_id="r0")
         follower._sync_ctx.scatter.side_effect = [leader._sync_ctx.scatter.call_args_list[0].args[0]]
         ftid0 = follower.prefetch_async("k0", np.arange(384, dtype=np.int64), sglang_req_id="r0")
@@ -275,7 +246,6 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(tid1, ftid1)
         self.assertGreaterEqual(tid1, 1_000_000_000)
 
-        # k0 completes -> enters unconsumed (6 blks).
         leader._sync_ctx.scatter.reset_mock()
         leader.kv_manager.try_wait.return_value = {
             10: SimpleNamespace(status="success", return_mask=np.ones(384, dtype=np.bool_)),
@@ -286,16 +256,14 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(leader._window_active_blocks_sum, 6)
         self.assertEqual(follower._window_active_blocks_sum, 6)
 
-        # No ongoing prefetches and r0 was never consumed -> poll_prefetch_batch evicts unconsumed k0
-        # so staged head k1 is promoted on both leader and follower.
         leader._sync_ctx.scatter.reset_mock()
         leader.poll_prefetch_batch(["k1"])
         follower._sync_ctx.scatter.side_effect = [leader._sync_ctx.scatter.call_args_list[0].args[0]]
         follower.poll_prefetch_batch(["k1"])
         self.assertEqual(leader._ongoing_prefetches, {"k1": 11})
         self.assertEqual(follower._ongoing_prefetches, {"k1": 11})
-        self.assertEqual(leader._window_unconsumed_rids, {})
-        self.assertEqual(follower._window_unconsumed_rids, {})
+        self.assertEqual(leader._prefetch_window._unconsumed, {})
+        self.assertEqual(follower._prefetch_window._unconsumed, {})
 
     def test_disabled_when_both_limits_zero(self):
         c = _DummyConnector()
@@ -315,166 +283,332 @@ class TestPrefetchWindowGating(unittest.TestCase):
             c.prefetch_async(f"k{i}", np.arange(64, dtype=np.int64), sglang_req_id=f"r{i}")
             for i in range(4)
         ]
-        # First 3 (3 blocks total) launch immediately; 4th stages only due to max_blocks=3.
         self.assertEqual(tids[:3], [1, 2, 3])
         self.assertGreaterEqual(tids[3], 1_000_000_000)
         self.assertEqual(len(c._ongoing_prefetches), 3)
         self.assertEqual(list(c._staged_prefetches), ["k3"])
 
-    def test_oversized_foreground_with_smaller_early_reservation_does_not_stall(self):
-        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
-        c.kv_manager.prefetch_async.side_effect = [(10, 256), (11, 320)]
-        pw.install_prefetch_window(c, max_blocks=4, max_inflight=2)
-
-        early_tid = c.try_submit_early_prefetch(
-            "req-1", np.arange(4 * 64, dtype=np.int64)
-        )
-        self.assertEqual(early_tid, 10)
-        self.assertEqual(c._early_reserved_blocks, 4)
-
-        fg_tid = c.prefetch_async(
-            "rid-1", np.arange(5 * 64, dtype=np.int64), sglang_req_id="req-1"
-        )
-        self.assertEqual(fg_tid, 11)
-        self.assertFalse(c._staged_prefetches)
-        self.assertEqual(c._early_reserved_blocks, 0)
-        self.assertEqual(c._window_active_blocks_sum, 5)
-        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
-        c.kv_manager.cancel.assert_called_once_with([10])
-
-    def test_early_adopt_timeout_preserves_single_owner_and_prefix_index(self):
-        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
-        entered, resume = Event(), Event()
-        tokens = np.arange(2 * 64, dtype=np.int64)
-        prefetch_tasks = {}
-
-        def prefetch(**kwargs):
-            entered.set()
-            self.assertTrue(resume.wait(5))
-            prefetch_tasks["prefix-key"] = 10
-            return 10, len(kwargs["token_ids"])
-
-        c.kv_manager.prefetch_async.side_effect = prefetch
-        pw.install_prefetch_window(c, max_blocks=8, max_inflight=1)
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(c.try_submit_early_prefetch, "req-slow", tokens)
-            self.assertTrue(entered.wait(3))
-            # Timeout waiting for slow background submit stages the foreground
-            # request without issuing a duplicate prefetch_async call.
-            fg_tid = c.prefetch_async("rid-slow", tokens, sglang_req_id="req-slow")
-            self.assertGreaterEqual(fg_tid, 1_000_000_000)
-            self.assertEqual(list(c._staged_prefetches), ["rid-slow"])
-            self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
-
-            # Polling while background is still submitting returns non-blockingly.
-            t0 = time.monotonic()
-            self.assertEqual(c.poll_prefetch_batch(["rid-slow"]), [False])
-            self.assertLess(time.monotonic() - t0, 0.25)
-            self.assertEqual(list(c._staged_prefetches), ["rid-slow"])
-            self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
-
-            resume.set()
-            early_ret = fut.result(3)
-
-        self.assertEqual(early_ret, 10)
-        # Next poll adopts the single background task without cancel/overwrite.
-        self.assertEqual(c.poll_prefetch_batch(["rid-slow"]), [False])
-        self.assertEqual(c._ongoing_prefetches, {"rid-slow": 10})
-        self.assertFalse(c._staged_prefetches)
-        self.assertFalse(c._early_prefetches)
-        self.assertEqual(c._early_reserved_blocks, 0)
-        self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
-        c.kv_manager.cancel.assert_not_called()
-        self.assertEqual(prefetch_tasks.get("prefix-key"), 10)
-
-    def test_staged_early_owner_breaks_head_of_line_deadlock_on_admit_and_poll(self):
-        tokens_b = np.arange(4 * 64, dtype=np.int64)
-        tokens_a = np.arange(2 * 64, dtype=np.int64)
-        tokens_c = np.arange(1 * 64, dtype=np.int64)
-
-        # Subtest A: single-request admit adopts early reservation behind staged head A.
-        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
-        c.kv_manager.prefetch_async.side_effect = [(10, 256), (11, 128), (12, 64)]
+    def test_single_poll_promotes_at_most_one_and_batch_poll_promotes_all(self):
+        c = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        c._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
+        c.kv_manager.prefetch_async.side_effect = [(80, 256), (81, 128), (82, 128)]
         pw.install_prefetch_window(c, max_blocks=4, max_inflight=4)
-        self.assertEqual(c.try_submit_early_prefetch("req-B", tokens_b), 10)
-        v_a = c.prefetch_async("rid-A", tokens_a, sglang_req_id="req-A")
-        self.assertGreaterEqual(v_a, 1_000_000_000)
-        self.assertEqual(list(c._staged_prefetches), ["rid-A"])
-        self.assertEqual(c.prefetch_async("rid-B", tokens_b, sglang_req_id="req-B"), 10)
-        self.assertEqual(c._ongoing_prefetches, {"rid-B": 10})
-        self.assertEqual(list(c._staged_prefetches), ["rid-A"])
 
-        # Subtest B: poll_prefetch_batch promotes staged early owner B past blocked A,
-        # while keeping non-early C behind A; check_prefetch_progress does the same.
-        for use_single_poll in (False, True):
-            with self.subTest(use_single_poll=use_single_poll):
-                c2 = _DummyConnector(num_cpu_blocks=20, page_size=64)
-                entered, resume = Event(), Event()
+        self.assertEqual(
+            c.prefetch_async("k0", np.arange(4 * 64, dtype=np.int64), sglang_req_id="r0"),
+            80,
+        )
+        self.assertGreaterEqual(
+            c.prefetch_async("k1", np.arange(2 * 64, dtype=np.int64), sglang_req_id="r1"),
+            1_000_000_000,
+        )
+        self.assertGreaterEqual(
+            c.prefetch_async("k2", np.arange(2 * 64, dtype=np.int64), sglang_req_id="r2"),
+            1_000_000_000,
+        )
 
-                def slow_b(**kwargs):
-                    if len(kwargs["token_ids"]) == len(tokens_b):
-                        entered.set()
-                        self.assertTrue(resume.wait(5))
-                        return 20, len(tokens_b)
-                    return 21, len(kwargs["token_ids"])
+        c.kv_manager.try_wait.side_effect = None
+        c.kv_manager.try_wait.return_value = {
+            80: SimpleNamespace(status="success", return_mask=np.ones(256, dtype=np.bool_)),
+        }
+        self.assertTrue(c.check_prefetch_progress("k0"))
+        c.lookup_kv([1, 2], None, rid="k0", sglang_req_id="r0")
 
-                c2.kv_manager.prefetch_async.side_effect = slow_b
-                pw.install_prefetch_window(c2, max_blocks=4, max_inflight=4)
+        c._sync_ctx.scatter.reset_mock()
+        self.assertFalse(c.check_prefetch_progress("k1"))
+        self.assertEqual(c._sync_ctx.scatter.call_count, 1)
+        self.assertEqual(c._ongoing_prefetches, {"k1": 81})
+        self.assertEqual(list(c._staged_prefetches), ["k2"])
 
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(c2.try_submit_early_prefetch, "req-B", tokens_b)
-                    self.assertTrue(entered.wait(3))
-                    v_a2 = c2.prefetch_async("rid-A", tokens_a, sglang_req_id="req-A")
-                    v_b2 = c2.prefetch_async("rid-B", tokens_b, sglang_req_id="req-B")
-                    v_c2 = c2.prefetch_async("rid-C", tokens_c, sglang_req_id="req-C")
-                    self.assertGreaterEqual(min(v_a2, v_b2, v_c2), 1_000_000_000)
-                    resume.set()
-                    self.assertEqual(fut.result(3), 20)
+        c2 = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        c2._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
+        c2.kv_manager.prefetch_async.side_effect = [(90, 256), (91, 128), (92, 128)]
+        pw.install_prefetch_window(c2, max_blocks=4, max_inflight=4)
+        self.assertEqual(
+            c2.prefetch_async("k0", np.arange(4 * 64, dtype=np.int64), sglang_req_id="r0"),
+            90,
+        )
+        self.assertGreaterEqual(
+            c2.prefetch_async("k1", np.arange(2 * 64, dtype=np.int64), sglang_req_id="r1"),
+            1_000_000_000,
+        )
+        self.assertGreaterEqual(
+            c2.prefetch_async("k2", np.arange(2 * 64, dtype=np.int64), sglang_req_id="r2"),
+            1_000_000_000,
+        )
+        c2.kv_manager.try_wait.side_effect = None
+        c2.kv_manager.try_wait.return_value = {
+            90: SimpleNamespace(status="success", return_mask=np.ones(256, dtype=np.bool_)),
+        }
+        self.assertTrue(c2.check_prefetch_progress("k0"))
+        c2.lookup_kv([1, 2], None, rid="k0", sglang_req_id="r0")
+        c2._sync_ctx.scatter.reset_mock()
+        self.assertEqual(c2.poll_prefetch_batch(["k1", "k2"]), [False, False])
+        self.assertEqual(c2._sync_ctx.scatter.call_count, 1)
+        self.assertEqual(c2._ongoing_prefetches, {"k1": 91, "k2": 92})
+        self.assertEqual(c2._staged_prefetches, {})
 
-                self.assertEqual(
-                    list(c2._staged_prefetches), ["rid-A", "rid-B", "rid-C"]
-                )
-                if use_single_poll:
-                    self.assertFalse(c2.check_prefetch_progress("rid-A"))
-                else:
-                    self.assertEqual(
-                        c2.poll_prefetch_batch(["rid-A", "rid-B", "rid-C"]),
-                        [False, False, False],
-                    )
-                self.assertEqual(c2._ongoing_prefetches, {"rid-B": 20})
-                self.assertEqual(list(c2._staged_prefetches), ["rid-A", "rid-C"])
-                self.assertEqual(c2._early_reserved_blocks, 0)
+    def test_single_poll_scatter_parity_when_clocks_diverge_across_ranks(self):
+        leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        leader._prefetch_wait_s = 1.0
+        follower._prefetch_wait_s = 1.0
+        leader.kv_manager.prefetch_async.side_effect = [(400, 64)]
 
-    def test_poll_sweeps_expired_early_reservation_to_unblock_staged_head(self):
-        tokens_b = np.arange(4 * 64, dtype=np.int64)
-        tokens_a = np.arange(2 * 64, dtype=np.int64)
-        for use_single_poll in (False, True):
-            with self.subTest(use_single_poll=use_single_poll):
-                c = _DummyConnector(num_cpu_blocks=20, page_size=64)
-                c.kv_manager.prefetch_async.side_effect = [(30, 256), (31, 128)]
-                pw.install_prefetch_window(c, max_blocks=4, max_inflight=4)
+        pw.install_prefetch_window(leader, max_blocks=1, max_inflight=1)
+        pw.install_prefetch_window(follower, max_blocks=1, max_inflight=1)
 
-                self.assertEqual(
-                    c.try_submit_early_prefetch("req-B", tokens_b, ttl_s=1.0), 30
-                )
-                v_a = c.prefetch_async("rid-A", tokens_a, sglang_req_id="req-A")
-                self.assertGreaterEqual(v_a, 1_000_000_000)
-                self.assertEqual(list(c._staged_prefetches), ["rid-A"])
+        sent = []
 
-                with c._early_prefetch_lock:
-                    c._early_prefetches["req-B"]["created_mono"] -= 10.0
+        def leader_scatter(obj, channel=None):
+            sent.append(obj)
+            return obj
 
-                if use_single_poll:
-                    self.assertFalse(c.check_prefetch_progress("rid-A"))
-                else:
-                    self.assertEqual(c.poll_prefetch_batch(["rid-A"]), [False])
+        def follower_scatter(_obj, channel=None):
+            self.assertTrue(sent, "follower entered scatter without leader message!")
+            return sent.pop(0)
 
-                c.kv_manager.cancel.assert_called_once_with([30])
-                self.assertFalse(c._early_prefetches)
-                self.assertEqual(c._early_reserved_blocks, 0)
-                self.assertEqual(c._ongoing_prefetches, {"rid-A": 31})
-                self.assertFalse(c._staged_prefetches)
+        leader._sync_ctx.scatter.side_effect = leader_scatter
+        follower._sync_ctx.scatter.side_effect = follower_scatter
+
+        tokens = np.arange(64, dtype=np.int64)
+        for rid, req_id in (("k0", "r0"), ("k1", "r1"), ("k2", "r2")):
+            lt = leader.prefetch_async(rid, tokens, sglang_req_id=req_id)
+            ft = follower.prefetch_async(rid, tokens, sglang_req_id=req_id)
+            self.assertEqual(lt, ft)
+        self.assertEqual(sent, [])
+
+        follower._staged_prefetches["k2"].staged_mono -= 10.0
+        self.assertFalse(leader.check_prefetch_progress("k2"))
+        self.assertFalse(follower.check_prefetch_progress("k2"))
+        self.assertEqual(sent, [])
+
+        follower._staged_prefetches["k2"].staged_mono += 10.0
+        leader._staged_prefetches["k2"].staged_mono -= 10.0
+        self.assertFalse(leader.check_prefetch_progress("k2"))
+        self.assertFalse(follower.check_prefetch_progress("k2"))
+        self.assertEqual(sent, [])
+
+        self.assertFalse(leader.check_prefetch_progress("k1"))
+        self.assertFalse(follower.check_prefetch_progress("k1"))
+        self.assertEqual(sent, [])
+        self.assertNotIn("k2", leader._staged_prefetches)
+        self.assertNotIn("k2", follower._staged_prefetches)
+        self.assertTrue(leader.check_prefetch_progress("k2"))
+        self.assertTrue(follower.check_prefetch_progress("k2"))
+        self.assertEqual(sent, [])
+
+    def test_batch_poll_ongoing_timeout_does_not_free_budget_until_backend_terminates(self):
+        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
+        c._prefetch_wait_s = 0.05
+        c.sticky_cancel_tids.add(700)
+        c.kv_manager.prefetch_async.side_effect = [(700, 64), (701, 64)]
+        pw.install_prefetch_window(c, max_blocks=1, max_inflight=1)
+
+        tokens = np.arange(64, dtype=np.int64)
+        self.assertEqual(c.prefetch_async("k0", tokens, sglang_req_id="r0"), 700)
+        self.assertGreaterEqual(
+            c.prefetch_async("k1", tokens, sglang_req_id="r1"), 1_000_000_000
+        )
+
+        c._prefetch_contexts["k0"].start_ns -= int(2e9)
+        done_flags = c.poll_prefetch_batch(["k0", "k1"])
+        self.assertEqual(done_flags, [True, False])
+        self.assertIn(700, c.cancelled_tids)
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
+        self.assertEqual(c._ongoing_prefetches, {})
+        self.assertEqual(list(c._staged_prefetches), ["k1"])
+        self.assertEqual(c._window_active_blocks_sum, 1)
+
+        c.sticky_cancel_tids.discard(700)
+        done_flags2 = c.poll_prefetch_batch(["k1"])
+        self.assertEqual(done_flags2, [False])
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
+        self.assertEqual(c._ongoing_prefetches, {"k1": 701})
+        self.assertEqual(c._staged_prefetches, {})
+
+    def test_reset_retains_undrained_running_tasks_after_drain_timeout(self):
+        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
+        c.sticky_cancel_tids.add(800)
+        c.kv_manager.prefetch_async.side_effect = [(800, 64), (801, 64)]
+        pw.install_prefetch_window(c, max_blocks=1, max_inflight=1)
+        c._prefetch_window._reset_drain_timeout_s = 0.02
+
+        tokens = np.arange(64, dtype=np.int64)
+        self.assertEqual(c.prefetch_async("k0", tokens, sglang_req_id="r0"), 800)
+
+        with self.assertLogs(pw.logger, level="WARNING") as cm:
+            c.reset()
+        self.assertTrue(any("retaining their window budget" in m for m in cm.output))
+        self.assertIn(800, c._prefetch_window._running_tasks)
+        self.assertEqual(c._window_active_blocks_sum, 1)
+
+        v1 = c.prefetch_async("k1", tokens, sglang_req_id="r1")
+        self.assertGreaterEqual(v1, 1_000_000_000)
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
+
+        c.sticky_cancel_tids.discard(800)
+        self.assertEqual(c.poll_prefetch_batch(["k1"]), [False])
+        self.assertEqual(c._ongoing_prefetches, {"k1": 801})
+
+    def test_probe_l2_and_warmup_l3_leader_only_zero_scatter_and_budgeted(self):
+        leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=20, page_size=64)
+        pw.install_prefetch_window(leader, max_blocks=8, max_inflight=4)
+        pw.install_prefetch_window(follower, max_blocks=8, max_inflight=4)
+
+        tokens = np.arange(256, dtype=np.int64)
+
+        # Follower is always a pure no-op with zero scatter and zero kv_manager calls.
+        self.assertEqual(follower.probe_l2_and_warmup_l3("r0", tokens, 64), (0, False))
+        follower._sync_ctx.scatter.assert_not_called()
+        follower.kv_manager.get_match.assert_not_called()
+
+        # Leader: L2 hit >= min_l2_hit -> cancels probe tid, no prefetch_async, zero scatter.
+        warm_mask = np.zeros(256, dtype=np.bool_)
+        warm_mask[64:192] = True
+        leader.kv_manager.get_match.return_value = (901, warm_mask)
+        l2_hit, launched = leader.probe_l2_and_warmup_l3(
+            "r0", tokens, 64, min_l2_hit=128
+        )
+        self.assertEqual((l2_hit, launched), (128, False))
+        self.assertIn(901, leader.cancelled_tids)
+        leader.kv_manager.prefetch_async.assert_not_called()
+        leader._sync_ctx.scatter.assert_not_called()
+
+        # Leader: L2 evicted (hit=0) -> cancels probe tid and fires non-blocking warmup.
+        leader.kv_manager.get_match.return_value = (902, np.zeros(256, dtype=np.bool_))
+        leader.kv_manager.prefetch_async.return_value = (950, 256)
+        l2_hit, launched = leader.probe_l2_and_warmup_l3(
+            "r0", tokens, 64, min_l2_hit=128
+        )
+        self.assertEqual((l2_hit, launched), (0, True))
+        self.assertIn(902, leader.cancelled_tids)
+        self.assertEqual(leader._ongoing_prefetches, {})
+        self.assertEqual(leader._staged_prefetches, {})
+        self.assertIn(950, leader._prefetch_window._running_tasks)
+        self.assertEqual(leader._window_active_blocks_sum, 4)
+        leader._sync_ctx.scatter.assert_not_called()
+
+        # Duplicate warmup for the same req_key while running is deduplicated.
+        self.assertEqual(
+            leader.probe_l2_and_warmup_l3("r0", tokens, 64, min_l2_hit=128), (0, False)
+        )
+        self.assertEqual(leader.kv_manager.prefetch_async.call_count, 1)
+
+        # Once warmup finishes, background reap moves it to unconsumed; lookup_kv releases it.
+        leader.kv_manager.try_wait.return_value = {
+            950: SimpleNamespace(status="success", return_mask=np.ones(256, dtype=np.bool_)),
+        }
+        leader._prefetch_window._reap_background_tasks_on_leader()
+        self.assertNotIn(950, leader._prefetch_window._running_tasks)
+        self.assertIn("__warmup__:r0", leader._prefetch_window._unconsumed)
+        self.assertEqual(leader._window_active_blocks_sum, 4)
+
+        leader.lookup_kv([1, 2], None, rid="k0", sglang_req_id="r0")
+        self.assertEqual(leader._prefetch_window._unconsumed, {})
+        self.assertEqual(leader._window_active_blocks_sum, 0)
+
+        # skip_probe=True bypasses get_match and launches warmup directly.
+        leader.kv_manager.get_match.reset_mock()
+        leader.kv_manager.prefetch_async.return_value = (951, 256)
+        self.assertEqual(
+            leader.probe_l2_and_warmup_l3("r1", tokens, 64, skip_probe=True), (0, True)
+        )
+        leader.kv_manager.get_match.assert_not_called()
+        self.assertIn(951, leader._prefetch_window._running_tasks)
+
+    def test_lookup_miss_does_not_zero_running_task_blocks_and_zero_load_success_reserves_nothing(self):
+        # Direction A: lookup_kv miss while a 4-block warmup/prefetch is still running
+        # MUST NOT zero its in-flight blocks or admit a second 4-block task into a 4-block window.
+        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
+        pw.install_prefetch_window(c, max_blocks=4, max_inflight=4)
+        tokens = np.arange(256, dtype=np.int64)  # 4 blocks
+
+        c.kv_manager.prefetch_async.return_value = (1001, 256)
+        self.assertEqual(
+            c.probe_l2_and_warmup_l3("r0", tokens, 64, skip_probe=True), (0, True)
+        )
+        self.assertEqual(c._window_active_blocks_sum, 4)
+
+        # Lookup miss for r0 while task 1001 is still running: budget MUST remain 4!
+        c.lookup_kv([1, 2], None, rid="lk0", sglang_req_id="r0")
+        self.assertEqual(c._window_active_blocks_sum, 4)
+        self.assertEqual(c._prefetch_window._running_tasks[1001].blocks, 4)
+
+        # Second 4-block foreground prefetch MUST stage instead of overflowing the 4-block window.
+        v1 = c.prefetch_async("k1", tokens, sglang_req_id="r1")
+        self.assertGreaterEqual(v1, 1_000_000_000)
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 1)
+
+        # Direction B (warmup): task 1001 completes with status="success" but 0 loaded tokens ->
+        # reserves 0 unconsumed blocks and immediately allows k1 to promote on poll!
+        c.kv_manager.try_wait.return_value = {
+            1001: SimpleNamespace(status="success", return_mask=np.zeros(256, dtype=np.bool_)),
+        }
+        c.kv_manager.prefetch_async.return_value = (1002, 256)
+        self.assertEqual(c.poll_prefetch_batch(["k1"]), [False])
+        self.assertEqual(c._prefetch_window._unconsumed, {})
+        self.assertEqual(c._ongoing_prefetches, {"k1": 1002})
+        self.assertEqual(c._window_active_blocks_sum, 4)
+
+        # Direction B (foreground): k2 stages behind k1; k1 returns status="success" with 0 loaded
+        # tokens -> reserves 0 unconsumed blocks and promotes k2 in the SAME poll_prefetch_batch!
+        v2 = c.prefetch_async("k2", tokens, sglang_req_id="r2")
+        self.assertGreaterEqual(v2, 1_000_000_000)
+        c.kv_manager.try_wait.return_value = {
+            1002: SimpleNamespace(status="success", return_mask=np.zeros(256, dtype=np.bool_)),
+        }
+        c.kv_manager.prefetch_async.return_value = (1003, 256)
+        self.assertEqual(c.poll_prefetch_batch(["k1", "k2"]), [True, False])
+        self.assertEqual(c.pop_prefetch_loaded_tokens("k1"), 0)
+        self.assertEqual(c._prefetch_window._unconsumed, {})
+        self.assertEqual(c._ongoing_prefetches, {"k2": 1003})
+        self.assertEqual(c._window_active_blocks_sum, 4)
+
+        # Partial load (128 tokens = 2 blocks out of 4 planned) reserves only 2 blocks, not 4.
+        c.kv_manager.try_wait.return_value = {
+            1003: SimpleNamespace(
+                status="success",
+                return_mask=np.concatenate(
+                    [np.ones(128, dtype=np.bool_), np.zeros(128, dtype=np.bool_)]
+                ),
+            ),
+        }
+        self.assertTrue(c.check_prefetch_progress("k2"))
+        self.assertEqual(c._prefetch_window._unconsumed["k2"].blocks, 2)
+        self.assertEqual(c._window_active_blocks_sum, 2)
+
+    def test_per_request_prefetch_coalesces_background_reap_within_round(self):
+        # Regression test for P2 #3: with a still-running cancelled task in
+        # _running_tasks, 16 sequential per-request prefetch_async calls must
+        # poll try_wait at most once instead of 16 times, and a round-level
+        # reap_background_tasks() reaps it immediately once the backend finishes.
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c.sticky_cancel_tids.add(900)
+        c.kv_manager.prefetch_async.side_effect = [(900, 64)] + [
+            (901 + i, 64) for i in range(16)
+        ]
+        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+        tokens = np.arange(64, dtype=np.int64)
+
+        self.assertEqual(c.prefetch_async("k_old", tokens, sglang_req_id="r_old"), 900)
+        c.cancel_prefetch("k_old")
+        self.assertIn(900, c._prefetch_window._running_tasks)
+        self.assertTrue(c._prefetch_window._running_tasks[900].cancelled)
+
+        c.kv_manager.try_wait.reset_mock()
+        for i in range(16):
+            tid = c.prefetch_async(f"k_{i}", tokens, sglang_req_id=f"r_{i}")
+            self.assertEqual(tid, 901 + i)
+
+        self.assertEqual(c.kv_manager.try_wait.call_count, 1)
+
+        # Next scheduling round: backend task terminates and round-level reap frees it.
+        c.sticky_cancel_tids.discard(900)
+        reaped = c.reap_background_tasks()
+        self.assertEqual(reaped, 1)
+        self.assertNotIn(900, c._prefetch_window._running_tasks)
 
 
 if __name__ == "__main__":
