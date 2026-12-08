@@ -627,3 +627,59 @@ def test_draft_store_notification_failure_without_launch_has_no_task():
         connector.store_kv("request", range(4), torch.arange(4))
     assert not connector._inflight_stores
     connector.kv_manager.launch.assert_not_called()
+
+
+def test_chunked_and_native_prefetch_skip_empty_and_l1_full_hit_cleanly(caplog):
+    import logging
+
+    class _L1FullHitTokens:
+        def __init__(self, materialize=()):
+            self._materialize = materialize
+
+        def is_l1_full_hit(self):
+            return True
+
+        def __len__(self):
+            return 128
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("L1 full-hit token provider must not materialize arrays")
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._prefetch_enabled = True
+    connector._chunked_prefetch = True
+    connector._chunked_prefetch_options = SimpleNamespace()
+    connector._prefetch_sessions = {}
+    connector._prefetch_result_sessions = {}
+    connector._prefetch_loaded_spans = {}
+    connector._prefetch_loaded_tokens = {}
+    connector._prefetch_planned_tokens = {}
+    connector._prefetch_l2_hit_tokens = {}
+    connector._prefetch_contexts = {}
+    connector._ongoing_prefetches = {}
+    connector._swa_kv_pool = None
+    connector._cache_namespace = lambda ns: ns
+    connector._new_op_context = lambda *a, **kw: SimpleNamespace(task_id=-1)
+    connector._log_cache_op = MagicMock()
+    exchanged = []
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=True,
+        needs_sync=True,
+        scatter=MagicMock(side_effect=lambda p, **_: exchanged.append(p) or p),
+    )
+    connector.kv_manager = MagicMock()
+
+    with caplog.at_level(logging.WARNING):
+        assert connector.prefetch_async("r_l1", _L1FullHitTokens(), namespace=["ns"]) == -1
+        assert connector.prefetch_async("r_empty", [], namespace=["ns"]) == -1
+
+    connector.kv_manager.start_prefetch.assert_not_called()
+    assert len(exchanged) == 2
+    assert all(p["error"] == "l1_hit_skip" for p in exchanged)
+    assert not any("prefetch admission failed" in rec.message for rec in caplog.records)
+
+    # Native (non-chunked) path also short-circuits is_l1_full_hit() cleanly.
+    connector._chunked_prefetch = False
+    assert connector.prefetch_async("r_native_l1", _L1FullHitTokens(), namespace=["ns"]) == -1
+    connector.kv_manager.prefetch_async.assert_not_called()
+    assert "r_native_l1" not in connector._ongoing_prefetches

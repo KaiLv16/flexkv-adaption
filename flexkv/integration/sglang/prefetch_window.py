@@ -550,7 +550,7 @@ class _PrefetchWindowController:
             )
             if ids.ndim != 1 or len(ids) != count:
                 if len(ids) == 0:
-                    return -1, 0, ""
+                    return -1, 0, "l1_hit_skip"
                 raise ValueError(
                     f"Expected 1-D prefetch token_ids of len {count}, got {ids.shape}"
                 )
@@ -697,13 +697,18 @@ class _PrefetchWindowController:
             if hasattr(c, "_prefetch_l2_hit_tokens"):
                 c._prefetch_l2_hit_tokens[s_rid] = 0
             if c._sync_ctx.is_sync_leader:
-                c._log_cache_op(
-                    staged.context,
-                    "complete",
-                    "failed",
-                    reason="task_not_created" if not err else None,
-                    error=err or None,
-                )
+                if err == "l1_hit_skip":
+                    c._log_cache_op(
+                        staged.context, "complete", "skipped", reason="l1_hit"
+                    )
+                else:
+                    c._log_cache_op(
+                        staged.context,
+                        "complete",
+                        "failed",
+                        reason="task_not_created" if not err else None,
+                        error=err or None,
+                    )
 
     def _release_evicted_unconsumed(self, evicted_rids) -> None:
         if not evicted_rids:
@@ -880,6 +885,8 @@ class _PrefetchWindowController:
             if tid >= 0:
                 sim_extra_inflight += 1
                 sim_extra_blocks += staged.blocks
+            elif err == "l1_hit_skip":
+                continue
             else:
                 break
         return promoted
@@ -958,13 +965,18 @@ class _PrefetchWindowController:
                 rid, task_id, planned_tokens, count, blocks, req_key, context
             )
         elif c._sync_ctx.is_sync_leader:
-            c._log_cache_op(
-                context,
-                "complete",
-                "failed",
-                reason="task_not_created" if not err else None,
-                error=err or None,
-            )
+            if err == "l1_hit_skip":
+                c._log_cache_op(
+                    context, "complete", "skipped", reason="l1_hit"
+                )
+            else:
+                c._log_cache_op(
+                    context,
+                    "complete",
+                    "failed",
+                    reason="task_not_created" if not err else None,
+                    error=err or None,
+                )
         return task_id
 
     def prefetch_batch_async(self, items):
@@ -1078,13 +1090,18 @@ class _PrefetchWindowController:
                     rid, tid, planned_tokens, count, blocks, req_key, context
                 )
             elif c._sync_ctx.is_sync_leader:
-                c._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    reason="task_not_created" if not err else None,
-                    error=err or None,
-                )
+                if err == "l1_hit_skip":
+                    c._log_cache_op(
+                        context, "complete", "skipped", reason="l1_hit"
+                    )
+                else:
+                    c._log_cache_op(
+                        context,
+                        "complete",
+                        "failed",
+                        reason="task_not_created" if not err else None,
+                        error=err or None,
+                    )
         return results
 
     def check_prefetch_progress(

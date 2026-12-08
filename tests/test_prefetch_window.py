@@ -645,6 +645,37 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(c._prefetch_loaded_tokens.pop("k_l2_and_l3", 0), 128)
         self.assertEqual(c._prefetch_l2_hit_tokens.pop("k_l2_and_l3", 0), 128)
 
+    def test_empty_materialized_tokens_skips_prefetch_cleanly_in_single_and_batch(self):
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c.kv_manager.prefetch_async.return_value = (3001, 128)
+        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+
+        class _LazyEmpty:
+            def __len__(self):
+                return 128
+
+            def __array__(self, dtype=None, copy=None):
+                return np.asarray((), dtype=dtype)
+
+        # Single path: empty materialized array skips kv_manager.prefetch_async and returns -1.
+        self.assertEqual(
+            c.prefetch_async("k_skip", _LazyEmpty(), sglang_req_id="r_skip"),
+            -1,
+        )
+        c.kv_manager.prefetch_async.assert_not_called()
+        self.assertNotIn("k_skip", c._ongoing_prefetches)
+
+        # Batch path: mixed L1-hit skip + normal request only launches the normal request.
+        tokens = np.arange(128, dtype=np.int64)
+        res = c.prefetch_batch_async(
+            [
+                ("k_b_skip", _LazyEmpty(), "r_b_skip", None),
+                ("k_b_hit", tokens, "r_b_hit", None),
+            ]
+        )
+        self.assertEqual(res, [-1, 3001])
+        c.kv_manager.prefetch_async.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2263,24 +2263,34 @@ class FlexKVConnector:
         prefetch_error: Optional[Exception] = None
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
-                prefetch_result = self.kv_manager.prefetch_async(
-                    token_ids=np.asarray(token_ids, dtype=np.int64),
-                    namespace=namespace,
-                    swa_aware=self._swa_kv_pool is not None,
-                )
-                # KVManager currently returns
-                # ``(task_id, actual_prefetch_tokens)`` even though older
-                # versions annotated this API as returning an int.  Accept
-                # both shapes so the SGLang connector remains compatible
-                # across FlexKV versions and never scatters a tuple as the
-                # task id.
-                task_id = (
-                    prefetch_result[0]
-                    if isinstance(prefetch_result, tuple)
-                    else prefetch_result
-                )
-                if isinstance(prefetch_result, tuple) and len(prefetch_result) > 1:
-                    planned_tokens = int(prefetch_result[1])
+                skip_fn = getattr(token_ids, "is_l1_full_hit", None)
+                if callable(skip_fn) and skip_fn():
+                    prefetch_error = None
+                    task_id = -1
+                else:
+                    ids = np.asarray(token_ids, dtype=np.int64)
+                    if ids.size == 0:
+                        prefetch_error = None
+                        task_id = -1
+                    else:
+                        prefetch_result = self.kv_manager.prefetch_async(
+                            token_ids=ids,
+                            namespace=namespace,
+                            swa_aware=self._swa_kv_pool is not None,
+                        )
+                        # KVManager currently returns
+                        # ``(task_id, actual_prefetch_tokens)`` even though older
+                        # versions annotated this API as returning an int.  Accept
+                        # both shapes so the SGLang connector remains compatible
+                        # across FlexKV versions and never scatters a tuple as the
+                        # task id.
+                        task_id = (
+                            prefetch_result[0]
+                            if isinstance(prefetch_result, tuple)
+                            else prefetch_result
+                        )
+                        if isinstance(prefetch_result, tuple) and len(prefetch_result) > 1:
+                            planned_tokens = int(prefetch_result[1])
             except Exception as exc:  # noqa: BLE001
                 prefetch_error = exc
                 task_id = -1
@@ -2433,15 +2443,23 @@ class FlexKVConnector:
         payload = {"handle": None, "error": None}
         if self._sync_ctx.is_sync_leader:
             try:
-                payload["handle"] = self.kv_manager.start_prefetch(
-                    np.asarray(token_ids, dtype=np.int64),
-                    replace(
-                        self._chunked_prefetch_options,
-                        candidate_start_token=candidate_start_token,
-                        swa_aware=self._swa_kv_pool is not None,
-                    ),
-                    namespace=namespace,
-                )
+                skip_fn = getattr(token_ids, "is_l1_full_hit", None)
+                if callable(skip_fn) and skip_fn():
+                    payload["error"] = "l1_hit_skip"
+                else:
+                    ids = np.asarray(token_ids, dtype=np.int64)
+                    if len(ids) == 0:
+                        payload["error"] = "l1_hit_skip"
+                    else:
+                        payload["handle"] = self.kv_manager.start_prefetch(
+                            ids,
+                            replace(
+                                self._chunked_prefetch_options,
+                                candidate_start_token=candidate_start_token,
+                                swa_aware=self._swa_kv_pool is not None,
+                            ),
+                            namespace=namespace,
+                        )
             except Exception as exc:
                 payload["error"] = str(exc)
         if _exchange is not None:
@@ -2451,7 +2469,8 @@ class FlexKVConnector:
                 payload, channel=FlexKVScatterChannel.PREFETCH_START
             )
         if payload["error"]:
-            logger.warning("[FlexKV] prefetch admission failed: %s", payload["error"])
+            if payload["error"] != "l1_hit_skip":
+                logger.warning("[FlexKV] prefetch admission failed: %s", payload["error"])
             return -1
         handle = payload["handle"]
         self._prefetch_sessions[rid] = handle
