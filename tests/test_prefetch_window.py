@@ -36,6 +36,7 @@ class _DummyConnector:
         self._prefetch_contexts = {}
         self._prefetch_planned_tokens = {}
         self._prefetch_loaded_tokens = {}
+        self._prefetch_l2_hit_tokens = {}
         self._pending_lookups = {}
         self._pending_lookup_contexts = {}
         self._sync_ctx = SimpleNamespace(
@@ -609,6 +610,40 @@ class TestPrefetchWindowGating(unittest.TestCase):
         reaped = c.reap_background_tasks()
         self.assertEqual(reaped, 1)
         self.assertNotIn(900, c._prefetch_window._running_tasks)
+
+    def test_prefetch_propagates_l2_hit_tokens_when_l3_loaded_is_zero(self):
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c.kv_manager.prefetch_async.side_effect = [(2001, 0), (2002, 128)]
+        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+        tokens = np.arange(256, dtype=np.int64)
+
+        # Single-request path: L3 loaded 0, but local Host L2 already had 192 tokens.
+        self.assertEqual(c.prefetch_async("k_l2_only", tokens, sglang_req_id="r1"), 2001)
+        c.kv_manager.try_wait.return_value = {
+            2001: SimpleNamespace(
+                status="success",
+                return_mask=np.zeros(256, dtype=np.bool_),
+                l2_hit_tokens=192,
+            )
+        }
+        self.assertTrue(c.check_prefetch_progress("k_l2_only"))
+        self.assertEqual(c._prefetch_loaded_tokens.pop("k_l2_only", 0), 0)
+        self.assertEqual(c._prefetch_l2_hit_tokens.pop("k_l2_only", 0), 192)
+
+        # Batch poll path: L2 had 128 tokens and L3 loaded 128 tail tokens.
+        self.assertEqual(c.prefetch_async("k_l2_and_l3", tokens, sglang_req_id="r2"), 2002)
+        c.kv_manager.try_wait.return_value = {
+            2002: SimpleNamespace(
+                status="success",
+                return_mask=np.concatenate(
+                    [np.zeros(128, dtype=np.bool_), np.ones(128, dtype=np.bool_)]
+                ),
+                l2_hit_tokens=128,
+            )
+        }
+        self.assertEqual(c.poll_prefetch_batch(["k_l2_and_l3"]), [True])
+        self.assertEqual(c._prefetch_loaded_tokens.pop("k_l2_and_l3", 0), 128)
+        self.assertEqual(c._prefetch_l2_hit_tokens.pop("k_l2_and_l3", 0), 128)
 
 
 if __name__ == "__main__":

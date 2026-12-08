@@ -236,6 +236,10 @@ class GetTransferPlan:
     # SWA read reservation held by this plan; released by an op callback on the
     # normal path, or by the abort path when the plan is cancelled unlaunched.
     swa_reservation: Optional["SWAReadReservation"] = None
+    # Number of contiguous prefix blocks already resident in local Host L2 (CPU)
+    # when this plan was created; surfaced on PREFETCH completion so SGLang's
+    # calc_priority() sees L2 hits even when L3 REMOTE2H loaded 0 new tokens.
+    cpu_matched_blocks: int = 0
 
     @classmethod
     def empty(cls) -> "GetTransferPlan":
@@ -334,12 +338,19 @@ class TransferPlanHandle:
     cancel racing a completion cannot double-unlock.
     """
 
-    __slots__ = ("_complete", "_abort", "_consumed")
+    __slots__ = ("_complete", "_abort", "_consumed", "cpu_matched_blocks")
 
-    def __init__(self, complete: Callable[[], None], abort: Callable[[], None]):
+    def __init__(
+        self,
+        complete: Callable[[], None],
+        abort: Callable[[], None],
+        *,
+        cpu_matched_blocks: int = 0,
+    ):
         self._complete = complete
         self._abort = abort
         self._consumed = False
+        self.cpu_matched_blocks = int(cpu_matched_blocks)
 
     def __call__(self) -> None:
         if self._consumed:
@@ -1267,6 +1278,7 @@ class GlobalCacheEngine:
                           buffer_to_free=plan.buffer_to_free,
                           deferred_inserts=plan.deferred_inserts,
                           swa_reservation=plan.swa_reservation),
+            cpu_matched_blocks=plan.cpu_matched_blocks,
         )
 
         op_callback_dict = plan.op_callback_dict
@@ -1845,6 +1857,7 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=num_gpu_blocks_to_transfer,
             deferred_inserts=deferred_inserts,
             swa_reservation=swa_reservation,
+            cpu_matched_blocks=int(cpu_matched_result.num_matched_blocks),
         )
 
     def _get_impl_cpu_ssd(self,
@@ -2152,6 +2165,7 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=num_gpu_blocks_to_transfer,
             deferred_inserts=deferred_inserts,
             swa_reservation=swa_reservation,
+            cpu_matched_blocks=int(cpu_matched_result.num_matched_blocks),
         )
 
     @_synchronized_cache_tree

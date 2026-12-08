@@ -511,7 +511,12 @@ class KVTaskManager:
             op_callback_dict=op_callback_dict,
             prefetch_has_swa_remote=prefetch_has_swa_remote,
             prefetch_namespace=namespace,
-            prefetch_swa_aware=swa_aware)
+            prefetch_swa_aware=swa_aware,
+            prefetch_local_hit_blocks=int(
+                getattr(callback, "prefetch_local_hit_blocks", 0)
+                or getattr(callback, "cpu_matched_blocks", 0)
+            ),
+        )
         job = getattr(callback, "prefetch_job", None)
         if job is not None:
             task = self.tasks[task_id]
@@ -1419,10 +1424,17 @@ class KVTaskEngine(KVTaskManager):
                     break
                 elif self.check_completed(task_id, completely=completely):
                     task = self.tasks[task_id]
+                    l2_hit_tokens = (
+                        int(getattr(task, "prefetch_local_hit_blocks", 0) or 0)
+                        * int(getattr(self.cache_engine, "tokens_per_block", 0) or 0)
+                        if task.task_type == TaskType.PREFETCH
+                        else 0
+                    )
                     return_responses[task_id] = KVResponse(
                         status=convert_to_response_status(task.status),
                         task_id=task_id,
-                        return_mask=task.return_mask
+                        return_mask=task.return_mask,
+                        l2_hit_tokens=l2_hit_tokens,
                     )
                     task.request_returned = True
                     if task.is_completed():

@@ -594,6 +594,7 @@ class _PrefetchWindowController:
         c._prefetch_contexts[rid] = context
         c._prefetch_planned_tokens[rid] = int(planned_tokens)
         c._prefetch_loaded_tokens.pop(rid, None)
+        getattr(c, "_prefetch_l2_hit_tokens", {}).pop(rid, None)
         self._token_counts[rid] = int(count)
         self._running_tasks[tid] = _BackendTask(
             task_id=tid,
@@ -613,12 +614,17 @@ class _PrefetchWindowController:
         loaded_tokens: int,
         backend_terminal: bool,
         now_mono: float,
+        l2_hit_tokens: int = 0,
     ) -> None:
         c = self._connector
         task_id = c._ongoing_prefetches.pop(rid, None)
         c._prefetch_planned_tokens.pop(rid, None)
         token_count = self._token_counts.pop(rid, 0)
         c._prefetch_loaded_tokens[rid] = int(loaded_tokens) if status == "success" else 0
+        if hasattr(c, "_prefetch_l2_hit_tokens"):
+            c._prefetch_l2_hit_tokens[rid] = (
+                int(l2_hit_tokens) if status == "success" else 0
+            )
 
         if task_id is not None:
             if backend_terminal:
@@ -660,6 +666,8 @@ class _PrefetchWindowController:
         if staged is None:
             return
         c._prefetch_loaded_tokens[s_rid] = 0
+        if hasattr(c, "_prefetch_l2_hit_tokens"):
+            c._prefetch_l2_hit_tokens[s_rid] = 0
         if c._sync_ctx.is_sync_leader:
             c._log_cache_op(
                 staged.context, "complete", "timeout", reason="staged_wait_timeout"
@@ -686,6 +694,8 @@ class _PrefetchWindowController:
             )
         else:
             c._prefetch_loaded_tokens[s_rid] = 0
+            if hasattr(c, "_prefetch_l2_hit_tokens"):
+                c._prefetch_l2_hit_tokens[s_rid] = 0
             if c._sync_ctx.is_sync_leader:
                 c._log_cache_op(
                     staged.context,
@@ -733,12 +743,13 @@ class _PrefetchWindowController:
     # ------------------------------------------------------------------
 
     def _settle_ongoing_on_leader(self, rid: str, task_id: int, responses: dict):
-        """Return ``(done, status, loaded_tokens, backend_terminal)``."""
+        """Return ``(done, status, loaded_tokens, l2_hit_tokens, backend_terminal)``."""
         c = self._connector
         status = "running"
         done = False
         backend_terminal = False
         loaded_tokens = 0
+        l2_hit_tokens = 0
         response = responses.get(task_id)
         if response is not None:
             status = _status_value(response)
@@ -746,6 +757,9 @@ class _PrefetchWindowController:
             backend_terminal = done
             if done and status == "success":
                 loaded_tokens = _extract_loaded_tokens(c, rid, response)
+                l2_hit_tokens = max(
+                    0, int(getattr(response, "l2_hit_tokens", 0) or 0)
+                )
         if not done and c._prefetch_wait_s is not None:
             context = c._prefetch_contexts[rid]
             elapsed_s = (time.perf_counter_ns() - context.start_ns) / 1e9
@@ -758,7 +772,8 @@ class _PrefetchWindowController:
                 status = "timeout"
                 backend_terminal = False
                 loaded_tokens = 0
-        return done, status, int(loaded_tokens), backend_terminal
+                l2_hit_tokens = 0
+        return done, status, int(loaded_tokens), int(l2_hit_tokens), backend_terminal
 
     def _collect_timed_out_staged_on_leader(self, now: float) -> list[str]:
         wait_s = getattr(self._connector, "_prefetch_wait_s", None)
@@ -1081,7 +1096,13 @@ class _PrefetchWindowController:
 
         if rid in c._ongoing_prefetches:
             task_id = c._ongoing_prefetches[rid]
-            done, status, loaded_tokens, backend_terminal = False, "running", 0, False
+            done, status, loaded_tokens, l2_hit_tokens, backend_terminal = (
+                False,
+                "running",
+                0,
+                0,
+                False,
+            )
             if c._sync_ctx.is_sync_leader and c.kv_manager is not None:
                 try:
                     completed = (
@@ -1095,7 +1116,7 @@ class _PrefetchWindowController:
                     )
                     c._log_cache_op(context, "poll", "failed", error=str(exc))
                     completed = {}
-                done, status, loaded_tokens, backend_terminal = (
+                done, status, loaded_tokens, l2_hit_tokens, backend_terminal = (
                     self._settle_ongoing_on_leader(rid, task_id, completed)
                 )
             payload = self._scatter(
@@ -1103,6 +1124,7 @@ class _PrefetchWindowController:
                     "done": done,
                     "status": status,
                     "loaded_tokens": loaded_tokens,
+                    "l2_hit_tokens": l2_hit_tokens,
                     "backend_terminal": backend_terminal,
                 },
                 self._scatter_channels.PREFETCH_PROGRESS,
@@ -1115,6 +1137,7 @@ class _PrefetchWindowController:
                     int(payload["loaded_tokens"]),
                     bool(payload.get("backend_terminal", payload["status"] != "timeout")),
                     time.monotonic(),
+                    l2_hit_tokens=int(payload.get("l2_hit_tokens", 0)),
                 )
             return bool(payload["done"])
 
@@ -1211,12 +1234,12 @@ class _PrefetchWindowController:
             backend_terminal_tids: set[int] = set()
             new_unconsumed_blocks = 0
             for rid, tid in ongoing_ids:
-                done, status, loaded, backend_terminal = self._settle_ongoing_on_leader(
-                    rid, tid, responses
+                done, status, loaded, l2_hit, backend_terminal = (
+                    self._settle_ongoing_on_leader(rid, tid, responses)
                 )
                 if done:
                     completed_entries.append(
-                        (rid, status, loaded, backend_terminal)
+                        (rid, status, loaded, backend_terminal, l2_hit)
                     )
                     if backend_terminal:
                         backend_terminal_tids.add(tid)
@@ -1250,9 +1273,16 @@ class _PrefetchWindowController:
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_PROGRESS)
 
         now_apply = time.monotonic()
-        for rid, status, loaded, backend_terminal in payload.get("completed", ()):
+        for entry in payload.get("completed", ()):
+            rid, status, loaded, backend_terminal = entry[:4]
+            l2_hit = int(entry[4]) if len(entry) > 4 else 0
             self._apply_ongoing_completion(
-                rid, status, int(loaded), bool(backend_terminal), now_apply
+                rid,
+                status,
+                int(loaded),
+                bool(backend_terminal),
+                now_apply,
+                l2_hit_tokens=l2_hit,
             )
         for s_rid in payload.get("timed_out_staged", ()):
             self._apply_staged_timeout(s_rid)

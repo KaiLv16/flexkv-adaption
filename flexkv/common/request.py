@@ -35,6 +35,7 @@ class KVResponse:
     status: KVResponseStatus
     task_id: int
     return_mask: Optional[Union[np.ndarray, List[np.ndarray]]]
+    l2_hit_tokens: int = 0
 
     def get_mask(self, idx: int) -> torch.Tensor:
         assert self.return_mask is not None and isinstance(self.return_mask, list), "return_mask must be a list of np.ndarray"

@@ -574,6 +574,7 @@ class FlexKVConnector:
         self._prefetch_contexts: Dict[str, _CacheOpContext] = {}
         self._prefetch_planned_tokens: Dict[str, int] = {}
         self._prefetch_loaded_tokens: Dict[str, int] = {}
+        self._prefetch_l2_hit_tokens: Dict[str, int] = {}
         self._prefetch_enabled = bool(
             self.cache_config.enable_ssd
             or self.cache_config.enable_remote
@@ -2327,6 +2328,7 @@ class FlexKVConnector:
         done = False
         status = "running"
         loaded_tokens = 0
+        l2_hit_tokens = 0
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
                 if _results is None:
@@ -2366,6 +2368,9 @@ class FlexKVConnector:
                         )
                     else:
                         loaded_tokens = int(np.count_nonzero(return_mask))
+                    l2_hit_tokens = max(
+                        0, int(getattr(response, "l2_hit_tokens", 0) or 0)
+                    )
             if not done and self._prefetch_wait_s is not None:
                 context = self._prefetch_contexts[rid]
                 elapsed_s = (time.perf_counter_ns() - context.start_ns) / 1e9
@@ -2379,24 +2384,38 @@ class FlexKVConnector:
                     done = True
                     status = KVResponseStatus.TIMEOUT.value
         if _exchange is not None:
-            payload = _exchange({"done": done, "status": status, "loaded_tokens": loaded_tokens})
-            done, status, loaded_tokens = payload["done"], payload["status"], payload["loaded_tokens"]
+            payload = _exchange(
+                {
+                    "done": done,
+                    "status": status,
+                    "loaded_tokens": loaded_tokens,
+                    "l2_hit_tokens": l2_hit_tokens,
+                }
+            )
+            done = payload["done"]
+            status = payload["status"]
+            loaded_tokens = int(payload["loaded_tokens"])
+            l2_hit_tokens = int(payload.get("l2_hit_tokens", 0))
         elif self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 {
                     "done": done,
                     "status": status,
                     "loaded_tokens": loaded_tokens,
+                    "l2_hit_tokens": l2_hit_tokens,
                 },
                 channel=FlexKVScatterChannel.PREFETCH_PROGRESS,
             )
             done = payload["done"]
             status = payload["status"]
             loaded_tokens = int(payload["loaded_tokens"])
+            l2_hit_tokens = int(payload.get("l2_hit_tokens", 0))
         if done:
             self._ongoing_prefetches.pop(rid, None)
             self._prefetch_planned_tokens.pop(rid, None)
             self._prefetch_loaded_tokens[rid] = loaded_tokens
+            if hasattr(self, "_prefetch_l2_hit_tokens"):
+                self._prefetch_l2_hit_tokens[rid] = l2_hit_tokens
             context = self._pop_context("_prefetch_contexts", rid, "prefetch", task_id)
             self._log_cache_op(
                 context,
@@ -2485,6 +2504,10 @@ class FlexKVConnector:
         """Return the successfully materialized REMOTE2H prefix once."""
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
+    def pop_prefetch_l2_hit_tokens(self, rid: str) -> int:
+        """Return the Host L2 (CPU) prefix hit tokens observed during prefetch."""
+        return int(getattr(self, "_prefetch_l2_hit_tokens", {}).pop(rid, 0))
+
     def cancel_prefetch(self, rid: str) -> None:
         if getattr(self, "_chunked_prefetch", False):
             handle = self._prefetch_sessions.pop(rid, None)
@@ -2495,6 +2518,7 @@ class FlexKVConnector:
             self._release_prefetch_result(rid)
             self._prefetch_loaded_spans.pop(rid, None)
             self._prefetch_loaded_tokens.pop(rid, None)
+            getattr(self, "_prefetch_l2_hit_tokens", {}).pop(rid, None)
             self.release_pending(rid)
             return
         lookup_task = self._pending_lookups.pop(rid, None)
@@ -2516,6 +2540,7 @@ class FlexKVConnector:
             self.kv_manager.cancel([task_id])
         self._prefetch_planned_tokens.pop(rid, None)
         self._prefetch_loaded_tokens.pop(rid, None)
+        getattr(self, "_prefetch_l2_hit_tokens", {}).pop(rid, None)
         context = getattr(self, "_prefetch_contexts", {}).pop(rid, None)
         if context is not None:
             self._log_cache_op(
@@ -2650,6 +2675,7 @@ class FlexKVConnector:
         self._ongoing_prefetches.clear()
         getattr(self, "_prefetch_planned_tokens", {}).clear()
         getattr(self, "_prefetch_loaded_tokens", {}).clear()
+        getattr(self, "_prefetch_l2_hit_tokens", {}).clear()
         self._inflight_loads.clear()
         self._completed_layerwise.clear()
         self._launched_load_tids.clear()
