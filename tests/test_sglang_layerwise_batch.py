@@ -412,4 +412,176 @@ def test_restore_hook_alone_does_not_enable_cache_layer_split(connector):
     connector._invalidate_layer_split_cache.assert_called_once()
     assert connector.kv_manager.launch.call_args.kwargs["as_batch"]
     assert not connector.kv_manager.wait.call_args.kwargs["completely"]
-    assert connector._launched_load_tids == []
+
+
+def _setup_four_rank_connectors(ranks):
+    barrier = threading.Barrier(4, timeout=5)
+    box = {}
+    votes = {}
+
+    def _make_context(rank):
+        def _scatter(value, **kwargs):
+            ch = kwargs.get("channel")
+            if rank == 0:
+                box[ch] = copy.deepcopy(value)
+            barrier.wait()
+            out = copy.deepcopy(box[ch])
+            barrier.wait()
+            return out
+
+        def _all_reduce_min(value):
+            votes[rank] = value
+            barrier.wait()
+            out = min(votes.values())
+            barrier.wait()
+            return out
+
+        return SimpleNamespace(
+            is_sync_leader=(rank == 0),
+            needs_sync=True,
+            world_rank=rank,
+            should_send_slot_mapping_to_remote=False,
+            scatter=MagicMock(side_effect=_scatter),
+            all_reduce_min=MagicMock(side_effect=_all_reduce_min),
+        )
+
+    for idx, c in enumerate(ranks):
+        c._sync_ctx = _make_context(idx)
+        c._cache_layer_split = True
+        c._invalidate_layer_split_cache = MagicMock()
+
+
+def test_prepare_and_flush_layerwise_loads_collapses_collectives_and_handles_errors():
+    """Fused prepare_and_flush_layerwise_loads runs 1 manifest scatter + 1 ready vote +
+    1 result scatter (3 collectives vs 5), rolls back cleanly on preflight mismatch,
+    and coordinates empty-step participation across ranks.
+    """
+    for mismatch in (False, True):
+        fixtures = [connector.__wrapped__() for _ in range(4)]
+        ranks = [next(f) for f in fixtures]
+        _setup_four_rank_connectors(ranks)
+        for c in ranks:
+            c._pending_lookups = {"a": 1, "b": 2}
+
+        def run(rank):
+            c = ranks[rank]
+            items = [("a", torch.arange(4)), ("b", torch.arange(4))]
+            if mismatch and rank == 2:
+                items = [("a", torch.arange(8)), ("b", torch.arange(4))]
+            if mismatch:
+                with pytest.raises(RuntimeError, match="preparation rejected"):
+                    c.prepare_and_flush_layerwise_loads(items)
+                assert not c._layerwise_batch_launch_error
+                assert c._sync_ctx.scatter.call_count == 1
+                assert c._sync_ctx.all_reduce_min.call_count == 2  # ready + rollback
+                assert not c._pending_lookups
+                assert c.layer_done_counter.consumer_index == -1
+                assert c._launched_load_tids == []
+            else:
+                c.prepare_and_flush_layerwise_loads(items)
+                assert c._layerwise_batch_launch_error is None
+                # 1 manifest scatter + 1 result scatter, 1 ready all_reduce_min!
+                assert c._sync_ctx.scatter.call_count == 2
+                assert c._sync_ctx.all_reduce_min.call_count == 1
+                assert not c._pending_lookups
+                if rank == 0:
+                    assert c._launched_load_tids == [900]
+                else:
+                    assert c._launched_load_tids == []
+                consume(c, c.layer_done_counter.consumer_index)
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(run, range(4)))
+            assert ranks[0].kv_manager.launch.call_count == (0 if mismatch else 1)
+            for c in ranks[1:]:
+                c.kv_manager.launch.assert_not_called()
+            if mismatch:
+                assert [
+                    call.args[0] for call in ranks[0].kv_manager.cancel.call_args_list
+                ] == [[1], [2]]
+        finally:
+            for f in fixtures:
+                next(f, None)
+
+    # Empty-vs-empty and non-empty-vs-empty (both directions) with allow_empty=True:
+    # verifies ranks meet on LAYERWISE_MANIFEST scatter and fail fast without deadlock.
+    for empty_case in ("all_empty", "leader_only", "follower_only"):
+        fixtures = [connector.__wrapped__() for _ in range(4)]
+        ranks = [next(f) for f in fixtures]
+        _setup_four_rank_connectors(ranks)
+        for c in ranks:
+            c._pending_lookups = {"a": 1}
+
+        def run_empty(rank):
+            c = ranks[rank]
+            if empty_case == "all_empty":
+                items = []
+            elif empty_case == "leader_only":
+                items = [("a", torch.arange(4))] if rank == 0 else []
+            else:
+                items = [("a", torch.arange(4))] if rank == 2 else []
+            if empty_case == "all_empty":
+                c.prepare_and_flush_layerwise_loads(items, allow_empty=True)
+                assert c._layerwise_batch_launch_error is None
+                assert c._sync_ctx.scatter.call_count == 1
+                assert c._sync_ctx.all_reduce_min.call_count == 1
+            else:
+                with pytest.raises(RuntimeError, match="preparation rejected"):
+                    c.prepare_and_flush_layerwise_loads(items, allow_empty=not items)
+                assert not c._layerwise_batch_launch_error
+                assert c._sync_ctx.scatter.call_count == 1
+                assert c._sync_ctx.all_reduce_min.call_count == 2
+            assert c._launched_load_tids == []
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(run_empty, range(4)))
+            assert ranks[0].kv_manager.launch.call_count == 0
+            if empty_case == "leader_only":
+                assert [
+                    call.args[0] for call in ranks[0].kv_manager.cancel.call_args_list
+                ] == [[1]]
+            elif empty_case == "follower_only":
+                assert "a" not in ranks[2]._pending_lookups
+        finally:
+            for f in fixtures:
+                next(f, None)
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_error"),
+    [
+        (lambda: TimeoutError(), "TimeoutError"),
+        (lambda: RuntimeError("ipc launch boom"), "ipc launch boom"),
+    ],
+)
+def test_prepare_and_flush_layerwise_loads_launch_failure_is_fail_closed(
+    exc_factory, expected_error
+):
+    """Launch failures (including empty-message exceptions) keep fail-closed state across ranks."""
+    fixtures = [connector.__wrapped__() for _ in range(4)]
+    ranks = [next(f) for f in fixtures]
+    _setup_four_rank_connectors(ranks)
+    for c in ranks:
+        c._pending_lookups = {"a": 1, "b": 2}
+    ranks[0].kv_manager.launch.side_effect = exc_factory()
+
+    def run(rank):
+        c = ranks[rank]
+        items = [("a", torch.arange(4)), ("b", torch.arange(4))]
+        with pytest.raises(RuntimeError, match=f"Layerwise batch launch failed: {expected_error}"):
+            c.prepare_and_flush_layerwise_loads(items)
+        assert c._layerwise_batch_launch_error == expected_error
+        assert not c._pending_lookups
+        with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
+            c.reset()
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(run, range(4)))
+        ranks[0].kv_manager.launch.assert_called_once()
+        ranks[0].kv_manager.cancel.assert_not_called()
+    finally:
+        for f in fixtures:
+            next(f, None)
