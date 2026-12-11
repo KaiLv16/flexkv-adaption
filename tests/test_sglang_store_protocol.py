@@ -683,3 +683,28 @@ def test_chunked_and_native_prefetch_skip_empty_and_l1_full_hit_cleanly(caplog):
     assert connector.prefetch_async("r_native_l1", _L1FullHitTokens(), namespace=["ns"]) == -1
     connector.kv_manager.prefetch_async.assert_not_called()
     assert "r_native_l1" not in connector._ongoing_prefetches
+
+
+def test_cancel_prefetch_preserves_tracking_when_backend_cancel_raises():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._chunked_prefetch = False
+    connector._pending_lookups = {}
+    connector._pending_lookup_contexts = {}
+    connector._ongoing_prefetches = {"r1": 77}
+    connector._prefetch_planned_tokens = {"r1": 128}
+    connector._prefetch_loaded_tokens = {}
+    connector._prefetch_l2_hit_tokens = {}
+    connector._prefetch_contexts = {}
+    connector._log_cache_op = MagicMock()
+    connector._sync_ctx = SimpleNamespace(is_sync_leader=True, needs_sync=False)
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.cancel.side_effect = RuntimeError("ipc timeout")
+
+    with pytest.raises(RuntimeError, match="ipc timeout"):
+        connector.cancel_prefetch("r1")
+    assert connector._ongoing_prefetches == {"r1": 77}
+
+    connector.kv_manager.cancel.side_effect = None
+    connector.cancel_prefetch("r1")
+    connector.kv_manager.cancel.assert_called_with([77])
+    assert "r1" not in connector._ongoing_prefetches

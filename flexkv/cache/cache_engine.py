@@ -1848,6 +1848,18 @@ class GlobalCacheEngine:
                 engine=swa_reservation.source.engine,
             )
 
+        usable_cpu_blocks = min(
+            int(cpu_matched_result.num_matched_blocks), int(block_mask_end)
+        )
+        if (swa_aware and not enable_gpu
+                and swa_read_source.found
+                and swa_read_source.device_type != DeviceType.CPU
+                and joint_prefetch_swa_slot < 0):
+            usable_cpu_blocks = min(
+                usable_cpu_blocks,
+                int(getattr(cpu_matched_result, "swa_hit_blocks", 0) or 0),
+            )
+
         return GetTransferPlan(
             transfer_graph=transfer_graph,
             finished_ops_ids=finished_ops_ids,
@@ -1857,7 +1869,7 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=num_gpu_blocks_to_transfer,
             deferred_inserts=deferred_inserts,
             swa_reservation=swa_reservation,
-            cpu_matched_blocks=int(cpu_matched_result.num_matched_blocks),
+            cpu_matched_blocks=usable_cpu_blocks,
         )
 
     def _get_impl_cpu_ssd(self,
@@ -2156,6 +2168,16 @@ class GlobalCacheEngine:
                 engine=swa_reservation.source.engine,
             )
         nvtx.end_range(nvtx_range)
+        usable_cpu_blocks = min(
+            int(cpu_matched_result.num_matched_blocks), int(block_mask_end)
+        )
+        if (swa_aware and not enable_gpu
+                and swa_read_source.found
+                and swa_read_source.device_type != DeviceType.CPU):
+            usable_cpu_blocks = min(
+                usable_cpu_blocks,
+                int(getattr(cpu_matched_result, "swa_hit_blocks", 0) or 0),
+            )
         return GetTransferPlan(
             transfer_graph=transfer_graph,
             finished_ops_ids=finished_ops_ids,
@@ -2165,7 +2187,7 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=num_gpu_blocks_to_transfer,
             deferred_inserts=deferred_inserts,
             swa_reservation=swa_reservation,
-            cpu_matched_blocks=int(cpu_matched_result.num_matched_blocks),
+            cpu_matched_blocks=usable_cpu_blocks,
         )
 
     @_synchronized_cache_tree

@@ -252,6 +252,30 @@ class _PrefetchWindowController:
         self._last_bg_reap_tids: tuple[int, ...] = ()
         self._bg_reap_coalesce_s: float = 0.05
 
+        # Leader-only adaptive L3 prefetch probe backoff: when consecutive L3
+        # prefetches yield zero loaded tokens, exponentially sample canary
+        # probes while preserving local L2 hit lengths via cpu_only get_match.
+        self._l3_backoff_enabled: bool = (
+            os.environ.get("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self._l3_backoff_tail_miss_threshold: int = max(
+            1, int(os.environ.get("FLEXKV_L3_PROBE_TAIL_MISS_THRESHOLD", "16"))
+        )
+        self._l3_backoff_tail_max_interval: int = max(
+            1, int(os.environ.get("FLEXKV_L3_PROBE_TAIL_MAX_INTERVAL", "32"))
+        )
+        self._l3_backoff_cold_miss_threshold: int = max(
+            1, int(os.environ.get("FLEXKV_L3_PROBE_COLD_MISS_THRESHOLD", "32"))
+        )
+        self._l3_backoff_cold_max_interval: int = max(
+            1, int(os.environ.get("FLEXKV_L3_PROBE_COLD_MAX_INTERVAL", "16"))
+        )
+        self._l3_backoff_tail_misses: int = 0
+        self._l3_backoff_tail_skip_budget: int = 0
+        self._l3_backoff_cold_misses: int = 0
+        self._l3_backoff_cold_skip_budget: int = 0
+
         # Derived observability mirror.
         connector._window_active_blocks_sum = 0
 
@@ -316,6 +340,98 @@ class _PrefetchWindowController:
         except Exception:  # noqa: BLE001
             logger.debug("[FlexKV] prefetch task cancel failed for %s", tids)
 
+    def _reset_l3_backoff(self) -> None:
+        self._l3_backoff_tail_misses = 0
+        self._l3_backoff_tail_skip_budget = 0
+        self._l3_backoff_cold_misses = 0
+        self._l3_backoff_cold_skip_budget = 0
+
+    def _has_active_l3_backoff(self) -> bool:
+        return bool(
+            getattr(self, "_l3_backoff_enabled", False)
+            and (
+                getattr(self, "_l3_backoff_tail_skip_budget", 0) > 0
+                or getattr(self, "_l3_backoff_cold_skip_budget", 0) > 0
+            )
+        )
+
+    def _consume_l3_backoff_skip(self, *, is_tail: bool) -> bool:
+        if not getattr(self, "_l3_backoff_enabled", False):
+            return False
+        if is_tail:
+            budget = getattr(self, "_l3_backoff_tail_skip_budget", 0)
+            if budget > 0:
+                self._l3_backoff_tail_skip_budget = budget - 1
+                return True
+            return False
+        budget = getattr(self, "_l3_backoff_cold_skip_budget", 0)
+        if budget > 0:
+            self._l3_backoff_cold_skip_budget = budget - 1
+            return True
+        return False
+
+    def _record_l3_backoff_outcome(
+        self, *, loaded_tokens: int, l2_hit_tokens: int
+    ) -> None:
+        if not getattr(self, "_l3_backoff_enabled", False):
+            return
+        if int(loaded_tokens) > 0:
+            self._reset_l3_backoff()
+            return
+        if int(l2_hit_tokens) > 0:
+            misses = getattr(self, "_l3_backoff_tail_misses", 0) + 1
+            self._l3_backoff_tail_misses = misses
+            threshold = max(
+                1, int(getattr(self, "_l3_backoff_tail_miss_threshold", 16))
+            )
+            max_interval = max(
+                1, int(getattr(self, "_l3_backoff_tail_max_interval", 32))
+            )
+            if misses >= threshold and max_interval > 1:
+                shift = min(6, misses - threshold + 1)
+                self._l3_backoff_tail_skip_budget = min(
+                    max_interval - 1, (1 << shift) - 1
+                )
+        else:
+            misses = getattr(self, "_l3_backoff_cold_misses", 0) + 1
+            self._l3_backoff_cold_misses = misses
+            threshold = max(
+                1, int(getattr(self, "_l3_backoff_cold_miss_threshold", 32))
+            )
+            max_interval = max(
+                1, int(getattr(self, "_l3_backoff_cold_max_interval", 16))
+            )
+            if misses >= threshold and max_interval > 1:
+                shift = min(6, misses - threshold + 1)
+                self._l3_backoff_cold_skip_budget = min(
+                    max_interval - 1, (1 << shift) - 1
+                )
+
+    def _probe_local_l2_tokens(self, ids: np.ndarray, resolved_ns) -> Optional[int]:
+        c = self._connector
+        km = getattr(c, "kv_manager", None)
+        get_match = getattr(km, "get_match", None)
+        if not callable(get_match):
+            return None
+        try:
+            res = get_match(
+                token_ids=ids,
+                cpu_only=True,
+                swa_aware=getattr(c, "_swa_kv_pool", None) is not None,
+                namespace=resolved_ns,
+            )
+            if res is None:
+                return None
+            match_tid, matched = res
+            if match_tid >= 0:
+                self._cancel_tasks_quiet([match_tid])
+            raw_hit = int(np.count_nonzero(matched)) if matched is not None else 0
+            ps = self._page_size()
+            return (raw_hit // ps) * ps
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[FlexKV] local L2 backoff probe failed: %s", exc)
+            return None
+
     def _reap_bg_responses(self, bg_tids: list[int], responses: dict, now: float) -> int:
         reaped = 0
         for tid in bg_tids:
@@ -332,20 +448,22 @@ class _PrefetchWindowController:
                     task.is_warmup
                     and not task.cancelled
                     and status == "success"
-                    and self.max_blocks > 0
                 ):
                     loaded_tokens = _extract_response_loaded_tokens(
                         resp, task.planned_tokens
                     )
-                    actual_blocks = self._actual_loaded_blocks(task, loaded_tokens)
-                    if actual_blocks > 0:
-                        u_key = f"__warmup__:{task.req_key}"
-                        self._unconsumed[u_key] = _UnconsumedBlocks(
-                            rid=u_key,
-                            req_key=task.req_key,
-                            blocks=actual_blocks,
-                            created_mono=now,
-                        )
+                    if loaded_tokens > 0:
+                        self._reset_l3_backoff()
+                    if self.max_blocks > 0:
+                        actual_blocks = self._actual_loaded_blocks(task, loaded_tokens)
+                        if actual_blocks > 0:
+                            u_key = f"__warmup__:{task.req_key}"
+                            self._unconsumed[u_key] = _UnconsumedBlocks(
+                                rid=u_key,
+                                req_key=task.req_key,
+                                blocks=actual_blocks,
+                                created_mono=now,
+                            )
         if reaped:
             self._sync_stats()
         self._last_bg_reap_mono = now
@@ -527,6 +645,18 @@ class _PrefetchWindowController:
         if reap_bg:
             self._reap_background_tasks_on_leader(force=False)
 
+        # Evaluate cheap read-only L1 full-hit skip BEFORE checking FIFO or
+        # window budget so an already-resident request is never staged behind
+        # cold requests when the prefetch window is full, and a promoted staged
+        # request re-verifies L1 freshness right before launching an L3 RPC.
+        skip_fn = getattr(token_ids, "is_l1_full_hit", None)
+        if callable(skip_fn):
+            try:
+                if skip_fn():
+                    return -1, 0, "l1_hit_skip"
+            except Exception as exc:  # noqa: BLE001
+                return -1, 0, str(exc)
+
         if not allow_new:
             return _DEFER_BUDGET
 
@@ -555,6 +685,16 @@ class _PrefetchWindowController:
                     f"Expected 1-D prefetch token_ids of len {count}, got {ids.shape}"
                 )
             resolved_ns = c._cache_namespace(namespace)
+            if (
+                self._has_active_l3_backoff()
+                and getattr(c, "_swa_kv_pool", None) is None
+            ):
+                l2_hit = self._probe_local_l2_tokens(ids, resolved_ns)
+                if l2_hit is not None and (
+                    l2_hit >= count
+                    or self._consume_l3_backoff_skip(is_tail=(l2_hit > 0))
+                ):
+                    return -1, l2_hit, "l3_backoff_skip"
             res = c.kv_manager.prefetch_async(
                 token_ids=ids,
                 namespace=resolved_ns,
@@ -695,11 +835,21 @@ class _PrefetchWindowController:
         else:
             c._prefetch_loaded_tokens[s_rid] = 0
             if hasattr(c, "_prefetch_l2_hit_tokens"):
-                c._prefetch_l2_hit_tokens[s_rid] = 0
+                c._prefetch_l2_hit_tokens[s_rid] = (
+                    int(planned_tokens) if err == "l3_backoff_skip" else 0
+                )
             if c._sync_ctx.is_sync_leader:
                 if err == "l1_hit_skip":
                     c._log_cache_op(
                         staged.context, "complete", "skipped", reason="l1_hit"
+                    )
+                elif err == "l3_backoff_skip":
+                    c._log_cache_op(
+                        staged.context,
+                        "complete",
+                        "skipped",
+                        tokens=staged.count,
+                        reason="l3_backoff",
                     )
                 else:
                     c._log_cache_op(
@@ -764,6 +914,10 @@ class _PrefetchWindowController:
                 loaded_tokens = _extract_loaded_tokens(c, rid, response)
                 l2_hit_tokens = max(
                     0, int(getattr(response, "l2_hit_tokens", 0) or 0)
+                )
+                self._record_l3_backoff_outcome(
+                    loaded_tokens=loaded_tokens,
+                    l2_hit_tokens=l2_hit_tokens,
                 )
         if not done and c._prefetch_wait_s is not None:
             context = c._prefetch_contexts[rid]
@@ -964,6 +1118,14 @@ class _PrefetchWindowController:
             self._commit_ongoing(
                 rid, task_id, planned_tokens, count, blocks, req_key, context
             )
+        elif err == "l3_backoff_skip":
+            c._prefetch_loaded_tokens[rid] = 0
+            if hasattr(c, "_prefetch_l2_hit_tokens"):
+                c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
+            if c._sync_ctx.is_sync_leader:
+                c._log_cache_op(
+                    context, "complete", "skipped", tokens=int(count), reason="l3_backoff"
+                )
         elif c._sync_ctx.is_sync_leader:
             if err == "l1_hit_skip":
                 c._log_cache_op(
@@ -1031,7 +1193,8 @@ class _PrefetchWindowController:
             launched = 0
             sim_blocks = 0
             for _idx, rid, token_ids, req_key, namespace, count, blocks, _ctx in pending:
-                if not fifo_blocked:
+                item_allow_new = not fifo_blocked
+                if item_allow_new:
                     inflight, active_blocks = self._usage(
                         new_unconsumed_blocks=sim_blocks
                     )
@@ -1044,7 +1207,7 @@ class _PrefetchWindowController:
                             and active_blocks + blocks > self.max_blocks
                         )
                     ):
-                        fifo_blocked = True
+                        item_allow_new = False
                 res = self._admit_and_launch_on_leader(
                     rid,
                     token_ids,
@@ -1052,7 +1215,7 @@ class _PrefetchWindowController:
                     blocks,
                     namespace,
                     req_key,
-                    allow_new=not fifo_blocked,
+                    allow_new=item_allow_new,
                     new_unconsumed_blocks=sim_blocks,
                     reap_bg=False,
                 )
@@ -1089,6 +1252,18 @@ class _PrefetchWindowController:
                 self._commit_ongoing(
                     rid, tid, planned_tokens, count, blocks, req_key, context
                 )
+            elif err == "l3_backoff_skip":
+                c._prefetch_loaded_tokens[rid] = 0
+                if hasattr(c, "_prefetch_l2_hit_tokens"):
+                    c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
+                if c._sync_ctx.is_sync_leader:
+                    c._log_cache_op(
+                        context,
+                        "complete",
+                        "skipped",
+                        tokens=int(count),
+                        reason="l3_backoff",
+                    )
             elif c._sync_ctx.is_sync_leader:
                 if err == "l1_hit_skip":
                     c._log_cache_op(
@@ -1340,6 +1515,7 @@ class _PrefetchWindowController:
         self._unconsumed.clear()
         self._token_counts.clear()
         self._consumed_since_poll = False
+        self._reset_l3_backoff()
 
         to_cancel: list[int] = []
         for tid, task in self._running_tasks.items():

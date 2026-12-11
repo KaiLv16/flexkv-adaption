@@ -676,6 +676,222 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(res, [-1, 3001])
         c.kv_manager.prefetch_async.assert_called_once()
 
+    def test_l1_full_hit_bypasses_full_prefetch_window_without_staging(self):
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c.kv_manager.prefetch_async.return_value = (4001, 128)
+        # Window holds only 2 blocks (= 128 tokens); one cold request fills it.
+        pw.install_prefetch_window(c, max_blocks=2, max_inflight=1)
+        cold_tokens = np.arange(128, dtype=np.int64)
+        self.assertEqual(
+            c.prefetch_async("k_cold", cold_tokens, sglang_req_id="r_cold"),
+            4001,
+        )
+
+        l1_checks = []
+        materialize_calls = []
+
+        class _L1HitTokens:
+            def __len__(self):
+                return 128
+
+            def is_l1_full_hit(self):
+                l1_checks.append(1)
+                return True
+
+            def __array__(self, dtype=None, copy=None):
+                materialize_calls.append(1)
+                return np.asarray((), dtype=dtype)
+
+        # Single path: L1 full-hit must skip immediately even though window is full.
+        self.assertEqual(
+            c.prefetch_async("k_l1_single", _L1HitTokens(), sglang_req_id="r_l1_s"),
+            -1,
+        )
+        self.assertEqual(len(l1_checks), 1)
+        self.assertEqual(len(materialize_calls), 0)
+        self.assertEqual(len(c._prefetch_window._staged), 0)
+
+        # Batch path: L1 full-hit skips immediately while cold request stages.
+        res = c.prefetch_batch_async(
+            [
+                ("k_l1_batch", _L1HitTokens(), "r_l1_b", None),
+                ("k_cold_2", cold_tokens, "r_cold_2", None),
+            ]
+        )
+        self.assertEqual(res[0], -1)
+        self.assertGreaterEqual(res[1], 0)
+        self.assertEqual(len(l1_checks), 2)
+        self.assertEqual(len(materialize_calls), 0)
+        self.assertEqual(list(c._prefetch_window._staged.keys()), ["k_cold_2"])
+
+    def test_poll_does_not_rescan_staged_l1_and_cancel_releases_without_evicting_unconsumed(self):
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c.kv_manager.prefetch_async.side_effect = [(6001, 128), (6002, 128)]
+        pw.install_prefetch_window(c, max_blocks=2, max_inflight=1)
+        cold_tokens = np.arange(128, dtype=np.int64)
+
+        # 1) Fill window with an inflight cold request k_run.
+        self.assertEqual(c.prefetch_async("k_run", cold_tokens, sglang_req_id="r_run"), 6001)
+
+        # 2) Stage k_staged while window is full; intake checks L1 once,
+        #    subsequent polls while blocked perform ZERO L1 rescans.
+        l1_checks = []
+
+        class _StagedTokens:
+            def __len__(self):
+                return 128
+
+            def is_l1_full_hit(self):
+                l1_checks.append(1)
+                return False
+
+            def __array__(self, dtype=None, copy=None):
+                return cold_tokens
+
+        vid = c.prefetch_async("k_staged", _StagedTokens(), sglang_req_id="r_s")
+        self.assertGreaterEqual(vid, 0)
+        self.assertEqual(len(l1_checks), 1)
+
+        l1_checks.clear()
+        c.kv_manager.try_wait.return_value = {}
+        self.assertEqual(c.poll_prefetch_batch(["k_run", "k_staged"]), [False, False])
+        self.assertEqual(len(l1_checks), 0)
+
+        # 3) Once k_run completes (unconsumed), SGLang cancelling k_staged on
+        #    aligned L1 hit removes it before next poll -> k_run stays unconsumed.
+        c.cancel_prefetch("k_staged")
+        self.assertNotIn("k_staged", c._prefetch_window._staged)
+        c.kv_manager.try_wait.return_value = {
+            6001: SimpleNamespace(status="success", return_mask=np.ones(128, dtype=np.bool_))
+        }
+        self.assertEqual(c.poll_prefetch_batch(["k_run"]), [True])
+        self.assertIn("k_run", c._prefetch_window._unconsumed)
+
+        # 4) When budget frees up, promoting a staged request that warmed into L1
+        #    re-checks is_l1_full_hit() before launching and skips kv_manager.prefetch_async.
+        c2 = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c2.kv_manager.prefetch_async.side_effect = [(7001, 128), (7002, 128)]
+        pw.install_prefetch_window(c2, max_blocks=2, max_inflight=1)
+        self.assertEqual(c2.prefetch_async("k1", cold_tokens, sglang_req_id="r1"), 7001)
+
+        hot_now = [False]
+        k2_l1_checks = []
+        k2_materialized = []
+
+        class _WarmBeforePromote:
+            def __len__(self):
+                return 128
+
+            def is_l1_full_hit(self):
+                k2_l1_checks.append(hot_now[0])
+                return hot_now[0]
+
+            def __array__(self, dtype=None, copy=None):
+                k2_materialized.append(1)
+                return cold_tokens
+
+        self.assertGreaterEqual(
+            c2.prefetch_async("k2", _WarmBeforePromote(), sglang_req_id="r2"), 0
+        )
+        # k1 finishes & is consumed -> budget opens; k2 warmed into L1 before promote!
+        c2.kv_manager.try_wait.return_value = {
+            7001: SimpleNamespace(status="success", return_mask=np.ones(128, dtype=np.bool_))
+        }
+        self.assertEqual(c2.poll_prefetch_batch(["k1"]), [True])
+        c2.lookup_kv([1, 2], None, rid="k1", sglang_req_id="r1")
+        hot_now[0] = True
+        c2.kv_manager.try_wait.return_value = {}
+        self.assertEqual(c2.poll_prefetch_batch(["k2"]), [True])
+        self.assertEqual(k2_l1_checks, [False, True])
+        self.assertEqual(k2_materialized, [])
+        self.assertEqual(c2.kv_manager.prefetch_async.call_count, 1)
+
+    def test_adaptive_l3_backoff_preserves_l2_hit_and_wakes_on_hit(self):
+        c = _DummyConnector(num_cpu_blocks=256, page_size=64)
+        c._prefetch_l2_hit_tokens = {}
+        pw.install_prefetch_window(c, max_blocks=64, max_inflight=16)
+        ctrl = c._prefetch_window
+        ctrl._l3_backoff_enabled = True
+        ctrl._l3_backoff_tail_miss_threshold = 2
+        ctrl._l3_backoff_tail_max_interval = 4
+        ctrl._l3_backoff_cold_miss_threshold = 2
+        ctrl._l3_backoff_cold_max_interval = 4
+        ctrl._reset_l3_backoff()
+
+        next_tid = [8000]
+
+        def _fake_prefetch_async(**kwargs):
+            next_tid[0] += 1
+            return (next_tid[0], 0)
+
+        c.kv_manager.prefetch_async.side_effect = _fake_prefetch_async
+        tokens = np.arange(192, dtype=np.int64)
+
+        # 1) First 2 tail prefetches (l2_hit=64, loaded=0) run normally -> triggers tail backoff (skip_budget=1).
+        for idx in range(2):
+            rid = f"t{idx}"
+            tid = c.prefetch_async(rid, tokens, sglang_req_id=f"r{idx}")
+            self.assertGreaterEqual(tid, 0)
+            c.kv_manager.try_wait.return_value = {
+                tid: SimpleNamespace(
+                    status="success",
+                    return_mask=np.zeros(192, dtype=np.bool_),
+                    l2_hit_tokens=64,
+                )
+            }
+            self.assertEqual(c.poll_prefetch_batch([rid]), [True])
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
+        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 1)
+
+        # 2) Next tail request short-circuits via cpu_only get_match, skipping prefetch_async
+        #    while still recording l2_hit_tokens=128 in _prefetch_l2_hit_tokens!
+        l2_mask = np.zeros(192, dtype=np.bool_)
+        l2_mask[:128] = True
+        c.kv_manager.get_match = MagicMock(return_value=(9901, l2_mask))
+        tid_skip = c.prefetch_async("t_skip", tokens, sglang_req_id="r_skip")
+        self.assertEqual(tid_skip, -1)
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
+        self.assertEqual(c._prefetch_l2_hit_tokens.get("t_skip"), 128)
+        c.kv_manager.cancel.assert_called_with([9901])
+
+        # 3) Batch with 1 canary miss (sets skip_budget=3) + 1 backed-off skip in same batch.
+        tid_canary, tid_batch_skip = c.prefetch_batch_async([
+            ("t_canary", tokens, 192, "r_c", None),
+            ("t_bskip", tokens, 192, "r_bs", None),
+        ])
+        self.assertGreaterEqual(tid_canary, 0)
+        # Complete canary with miss -> tail skip_budget becomes 3.
+        c.kv_manager.try_wait.return_value = {
+            tid_canary: SimpleNamespace(
+                status="success",
+                return_mask=np.zeros(192, dtype=np.bool_),
+                l2_hit_tokens=64,
+            )
+        }
+        self.assertEqual(c.poll_prefetch_batch(["t_canary"]), [True])
+        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 3)
+
+        # 4) While tail is backed off, a cold cross-node request (l2_hit=0) MUST NOT be throttled!
+        c.kv_manager.get_match = MagicMock(
+            return_value=(9902, np.zeros(192, dtype=np.bool_))
+        )
+        tid_cold = c.prefetch_async("t_cold", tokens, sglang_req_id="r_cold")
+        self.assertGreaterEqual(tid_cold, 0)
+
+        # 5) Cold request hits L3 (loaded=128) -> immediately resets BOTH tail & cold backoff!
+        hit_mask = np.zeros(192, dtype=np.bool_)
+        hit_mask[:128] = True
+        c.kv_manager.try_wait.return_value = {
+            tid_cold: SimpleNamespace(
+                status="success", return_mask=hit_mask, l2_hit_tokens=0
+            )
+        }
+        self.assertEqual(c.poll_prefetch_batch(["t_cold"]), [True])
+        self.assertEqual(ctrl._l3_backoff_tail_misses, 0)
+        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 0)
+        self.assertEqual(ctrl._l3_backoff_cold_misses, 0)
+        self.assertEqual(ctrl._l3_backoff_cold_skip_budget, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

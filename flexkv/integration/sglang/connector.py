@@ -2554,9 +2554,12 @@ class FlexKVConnector:
             )
         # Running tasks keep ownership until their graph drains (see
         # KVTaskManager._cancel_task); unlaunched tasks roll back immediately.
-        task_id = self._ongoing_prefetches.pop(rid, -1)
+        # Invoke backend cancel() BEFORE popping from _ongoing_prefetches so
+        # backend tracking is never lost if cancel() raises.
+        task_id = self._ongoing_prefetches.get(rid, -1)
         if task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             self.kv_manager.cancel([task_id])
+        self._ongoing_prefetches.pop(rid, None)
         self._prefetch_planned_tokens.pop(rid, None)
         self._prefetch_loaded_tokens.pop(rid, None)
         getattr(self, "_prefetch_l2_hit_tokens", {}).pop(rid, None)
