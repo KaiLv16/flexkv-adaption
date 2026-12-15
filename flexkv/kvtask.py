@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import queue
 import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, List, Union, Tuple, Sequence
@@ -32,6 +34,7 @@ from flexkv.cache.cache_engine import (
     CacheStrategy,
     DEFAULT_CACHE_STRATEGY,
     CPUONLY_CACHE_STRATEGY,
+    resolve_get_cache_strategy,
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
 from flexkv.common.request import KVResponseStatus, KVResponse
@@ -76,7 +79,7 @@ class KVTask:
     token_mask: Optional[np.ndarray]
 
     # cache engine return
-    graph: TransferOpGraph
+    graph: Optional[TransferOpGraph]
     return_mask: Union[np.ndarray, list[np.ndarray]]
     callback: Optional[Union[Callable, List[Callable]]]
     op_callback_dict: Dict[int, Callable]
@@ -107,6 +110,8 @@ class KVTask:
     prefetch_planned_hit_blocks: int = 0
     cancel_requested: bool = False
     prefetch_key: Optional[int] = None
+    async_probe_pending: bool = False
+    async_probe_meta: Optional[Dict[str, Any]] = None
 
     def is_completed(self) -> bool:
         return self.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]
@@ -258,6 +263,20 @@ class KVTaskManager:
 
         self.running_tasks: int = 0
 
+        # Dedicated single-thread background executor for stateless Mooncake L3
+        # batch_exists() probes so prefetch_async() never blocks the scheduler
+        # main thread on remote metadata RPCs.  All tree / task / transfer
+        # state mutations still happen exclusively on the main thread when
+        # _drain_async_prefetch_probes() runs inside _update_tasks().
+        self._async_probe_enabled: bool = (
+            os.environ.get("FLEXKV_ASYNC_PREFETCH_PROBE", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self._async_probe_results: queue.SimpleQueue = queue.SimpleQueue()
+        self._async_probe_executor: Optional[ThreadPoolExecutor] = None
+        self._async_probe_inflight: int = 0
+        self._remote_match_lock = threading.Lock()
+
     def start(self) -> None:
         for transfer_handle in self.transfer_handles:
             transfer_handle.start()
@@ -269,6 +288,13 @@ class KVTaskManager:
         self.shutdown()
 
     def shutdown(self) -> None:
+        executor = getattr(self, "_async_probe_executor", None)
+        if executor is not None:
+            self._async_probe_executor = None
+            try:
+                executor.shutdown(wait=True)
+            except Exception:  # noqa: BLE001
+                pass
         if hasattr(self, "transfer_handles") and self.transfer_handles is not None:
             for transfer_handle in self.transfer_handles:
                 transfer_handle.shutdown()
@@ -341,6 +367,8 @@ class KVTaskManager:
             return None
         task = self.tasks.get(prefetch_id)
         if task is None or task.task_type != TaskType.PREFETCH:
+            return None
+        if task.async_probe_pending or task.graph is None:
             return None
         if task.task_end_op_finished or task.status in (
                 TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -486,6 +514,113 @@ class KVTaskManager:
             with self.cache_engine._cache_tree_lock:
                 self._prefetch_task_plans -= 1
 
+    def _can_async_prefetch_probe(self, temp_cache_strategy: CacheStrategy) -> bool:
+        if not getattr(self, "_async_probe_enabled", False):
+            return False
+        if getattr(self, "_runtime", None) is not None:
+            return False
+        engine = self.cache_engine
+        if not isinstance(engine, GlobalCacheEngine):
+            return False
+        remote_engine = getattr(engine, "remote_cache_engine", None)
+        return (
+            bool(engine.cache_config.enable_remote)
+            and not temp_cache_strategy.ignore_remote
+            and remote_engine is not None
+            and bool(getattr(remote_engine, "stateless_remote_match", False))
+            and not getattr(engine, "enable_kv_sharing", False)
+        )
+
+    def _get_async_probe_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_async_probe_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="flexkv-l3-probe",
+            )
+            self._async_probe_executor = executor
+        return executor
+
+    def _drain_async_prefetch_probes(self) -> None:
+        result_queue = getattr(self, "_async_probe_results", None)
+        if result_queue is None:
+            return
+        while True:
+            try:
+                task_id, remote_res, queried_start, probe_error = result_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._async_probe_inflight = max(0, getattr(self, "_async_probe_inflight", 0) - 1)
+            task = self.tasks.get(task_id)
+            if task is None:
+                continue
+            meta = task.async_probe_meta
+            task.async_probe_meta = None
+            task.async_probe_pending = False
+            if task.cancel_requested:
+                task.status = TaskStatus.CANCELLED
+                self._log_task_terminal(task, task.status)
+                self._release_task(task_id)
+                continue
+            if probe_error is not None or meta is None:
+                flexkv_logger.warning(
+                    "[KVTaskEngine] async L3 prefetch probe failed task_id=%d: %s",
+                    task_id,
+                    probe_error,
+                )
+                task.transfer_failed = True
+                task.status = TaskStatus.FAILED
+                self._log_task_terminal(task, task.status)
+                if hasattr(self, "_terminal_tasks"):
+                    self._terminal_tasks[task_id] = time.monotonic()
+                if task.request_returned:
+                    self._release_task(task_id)
+                continue
+            try:
+                with self.cache_engine._cache_tree_lock:
+                    graph, return_mask, callback, op_callback_dict, task_end_op_id = (
+                        self.cache_engine._get_locked(
+                            request_id=task_id,
+                            sequence_meta=meta["sequence_meta"],
+                            block_start_idx=meta["block_start_idx"],
+                            block_end_idx=meta["block_end_idx"],
+                            gpu_block_ids=meta["gpu_block_ids"],
+                            token_mask=task.token_mask,
+                            temp_cache_strategy=meta["temp_cache_strategy"],
+                            dp_client_id=meta["dp_client_id"],
+                            swa_aware=meta["swa_aware"],
+                            precomputed_remote_match=remote_res,
+                            precomputed_remote_start=queried_start,
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                flexkv_logger.warning(
+                    "[KVTaskEngine] async L3 prefetch commit failed task_id=%d: %s",
+                    task_id,
+                    exc,
+                )
+                task.transfer_failed = True
+                task.status = TaskStatus.FAILED
+                self._log_task_terminal(task, task.status)
+                if hasattr(self, "_terminal_tasks"):
+                    self._terminal_tasks[task_id] = time.monotonic()
+                if task.request_returned:
+                    self._release_task(task_id)
+                continue
+            task.graph = graph
+            task.return_mask = return_mask
+            task.callback = callback
+            task.op_callback_dict = op_callback_dict
+            task.task_end_op_id = task_end_op_id
+            task.prefetch_has_swa_remote = any(
+                op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
+                for op in graph._op_map.values()
+            )
+            self.graph_to_task[graph.graph_id] = task_id
+            self._log_task_created(task)
+            self._process_empty_graph(task_id)
+            self._launch_task(task_id)
+
     def _create_prefetch_task(self,
                               task_id: int,
                               token_ids: np.ndarray,
@@ -499,6 +634,137 @@ class KVTaskManager:
         temp_cache_strategy = copy.deepcopy(DEFAULT_CACHE_STRATEGY)
         temp_cache_strategy.ignore_gpu = True  # upload to CPU only
         temp_cache_strategy.ignore_gds = True
+
+        resolved_strategy = (
+            resolve_get_cache_strategy(
+                self.cache_engine.use_mooncake_store_backend, temp_cache_strategy
+            )
+            if isinstance(self.cache_engine, GlobalCacheEngine)
+            else temp_cache_strategy
+        )
+        if self._can_async_prefetch_probe(resolved_strategy):
+            req = self.cache_engine._prepare_request(
+                token_ids, fake_token_mask, fake_slot_mapping, namespace
+            )
+            if req.block_end_idx > 0:
+                local_strategy = self.cache_engine._with_ignore_remote(resolved_strategy)
+                match_fn = (
+                    self.cache_engine.match_cpu_ssd_remote_accel
+                    if self.cache_engine.index_accel
+                    else self.cache_engine.match_cpu_ssd_remote
+                )
+                with self.cache_engine._cache_tree_lock:
+                    cpu_res, ssd_res, empty_remote_res = match_fn(
+                        req.sequence_meta, local_strategy
+                    )
+                    local_blocks = max(
+                        cpu_res.num_matched_blocks,
+                        ssd_res.num_matched_blocks,
+                    )
+                    if not swa_aware and local_blocks >= req.block_end_idx:
+                        graph, return_mask, callback, op_callback_dict, task_end_op_id = (
+                            self.cache_engine._get_locked(
+                                request_id=task_id,
+                                sequence_meta=req.sequence_meta,
+                                block_start_idx=req.block_start_idx,
+                                block_end_idx=req.block_end_idx,
+                                gpu_block_ids=req.gpu_block_ids,
+                                token_mask=fake_token_mask,
+                                temp_cache_strategy=resolved_strategy,
+                                dp_client_id=dp_client_id,
+                                swa_aware=swa_aware,
+                                precomputed_remote_match=empty_remote_res,
+                                precomputed_remote_start=req.block_end_idx,
+                            )
+                        )
+                        prefetch_has_swa_remote = any(
+                            op.transfer_type == TransferType.REMOTE2H
+                            and getattr(op, "is_swa", False)
+                            for op in graph._op_map.values()
+                        )
+                        self.tasks[task_id] = KVTask(
+                            task_id=task_id,
+                            task_type=TaskType.PREFETCH,
+                            task_end_op_id=task_end_op_id,
+                            task_end_op_finished=False,
+                            status=TaskStatus.READY,
+                            token_ids=token_ids,
+                            slot_mapping=fake_slot_mapping,
+                            token_mask=fake_token_mask,
+                            graph=graph,
+                            return_mask=return_mask,
+                            callback=callback,
+                            op_callback_dict=op_callback_dict,
+                            prefetch_has_swa_remote=prefetch_has_swa_remote,
+                            prefetch_namespace=namespace,
+                            prefetch_swa_aware=swa_aware,
+                        )
+                        key = self._gen_prefetch_key(token_ids, namespace)
+                        self.tasks[task_id].prefetch_key = key
+                        self.prefetch_tasks[key] = task_id
+                        self.graph_to_task[graph.graph_id] = task_id
+                        self._log_task_created(self.tasks[task_id])
+                        return
+
+                queried_start = (
+                    0
+                    if (swa_aware or not self.cache_engine.use_mooncake_store_backend)
+                    else local_blocks
+                )
+                probe_meta = {
+                    "sequence_meta": req.sequence_meta,
+                    "block_start_idx": req.block_start_idx,
+                    "block_end_idx": req.block_end_idx,
+                    "gpu_block_ids": req.gpu_block_ids,
+                    "temp_cache_strategy": resolved_strategy,
+                    "dp_client_id": dp_client_id,
+                    "swa_aware": swa_aware,
+                }
+                self.tasks[task_id] = KVTask(
+                    task_id=task_id,
+                    task_type=TaskType.PREFETCH,
+                    task_end_op_id=-1,
+                    task_end_op_finished=False,
+                    status=TaskStatus.READY,
+                    token_ids=token_ids,
+                    slot_mapping=fake_slot_mapping,
+                    token_mask=fake_token_mask,
+                    graph=None,
+                    return_mask=np.zeros(token_ids.shape[0], dtype=np.bool_),
+                    callback=None,
+                    op_callback_dict={},
+                    prefetch_has_swa_remote=False,
+                    prefetch_namespace=namespace,
+                    prefetch_swa_aware=swa_aware,
+                    async_probe_pending=True,
+                    async_probe_meta=probe_meta,
+                )
+                key = self._gen_prefetch_key(token_ids, namespace)
+                self.tasks[task_id].prefetch_key = key
+                self.prefetch_tasks[key] = task_id
+                self._async_probe_inflight = getattr(self, "_async_probe_inflight", 0) + 1
+
+                remote_engine = self.cache_engine.remote_cache_engine
+                result_queue = self._async_probe_results
+                remote_lock = self._remote_match_lock
+                seq_meta = req.sequence_meta
+
+                def _run_remote_probe() -> None:
+                    try:
+                        with remote_lock:
+                            if queried_start > 0:
+                                remote_res = remote_engine.match(
+                                    seq_meta, start_block=queried_start
+                                )
+                            else:
+                                remote_res = remote_engine.match(seq_meta)
+                        result_queue.put((task_id, remote_res, queried_start, None))
+                    except Exception as exc:  # noqa: BLE001
+                        result_queue.put((task_id, None, queried_start, exc))
+
+                self._get_async_probe_executor().submit(_run_remote_probe)
+                return
+
         graph, return_mask, callback, op_callback_dict, task_end_op_id = self.cache_engine.get(
             request_id=task_id,
             token_ids=token_ids,
@@ -567,6 +833,7 @@ class KVTaskManager:
                     transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
 
     def _update_tasks(self, timeout: float = 0.001) -> None:
+        self._drain_async_prefetch_probes()
         self._poll_prefetch_jobs()
         completed_ops = self._get_completed_ops(timeout)
         metrics_collector = get_global_collector()
@@ -864,6 +1131,12 @@ class KVTaskManager:
         if task is None:
             return
         task.request_returned = True
+        if task.async_probe_pending:
+            # Background L3 batch_exists() probe is still running; defer
+            # retirement to _drain_async_prefetch_probes() so no plan is
+            # ever committed for a cancelled task.
+            task.cancel_requested = True
+            return
         job = getattr(self, "prefetch_jobs", {}).get(task_id)
         job_only = job is not None and task.graph is not None and task.graph.num_ops == 0
         if task.status == TaskStatus.RUNNING and not job_only:
@@ -893,6 +1166,8 @@ class KVTaskManager:
 
     def check_completed(self, task_id: int, completely: bool = False) -> bool:
         task = self.tasks[task_id]
+        if task.async_probe_pending:
+            return False
         self._process_empty_graph(task_id)
         # Prefetch must wait for the graph terminal only. Joint Full+SWA graphs
         # may mark an early task_end (e.g. SWA REMOTE2H) while Full is still
@@ -951,9 +1226,9 @@ class KVTaskManager:
             self.task_id_counter += 1
             return old_value
 
-    def check_task_ready(self, task_id: int) -> TransferOpGraph:
+    def check_task_ready(self, task_id: int) -> Optional[TransferOpGraph]:
         task = self.tasks[task_id]
-        if task.is_completed():
+        if task.is_completed() or task.async_probe_pending or task.graph is None:
             return None
         if task.status != TaskStatus.READY:
             raise ValueError(f"Task {task_id} status is {task.status}, cannot launch")
@@ -1034,7 +1309,7 @@ class KVTaskManager:
 
     def _process_empty_graph(self, task_id: int) -> None:
         task = self.tasks[task_id]
-        if task.graph is None:
+        if task.async_probe_pending or task.graph is None:
             return
         if task.graph.num_ops == 0:
             if task.prefetch_job is not None:
@@ -1813,11 +2088,13 @@ class KVTaskEngine(KVTaskManager):
         ongoing = sum(1 for task in list(self.tasks.values()) if not task.is_completed())
         inflight_plans = self.cache_engine.inflight_lockfree_matches
         prefetch_plans = getattr(self, "_prefetch_task_plans", 0)
-        if ongoing or inflight_plans or prefetch_plans:
+        async_probes = getattr(self, "_async_probe_inflight", 0)
+        if ongoing or inflight_plans or prefetch_plans or async_probes:
             raise RuntimeError(
                 "reset_cache requires drained transfers; "
                 f"{ongoing} task(s) active, {inflight_plans} lock-free match(es) inflight, "
-                f"{prefetch_plans} prefetch task(s) being planned"
+                f"{prefetch_plans} prefetch task(s) being planned, "
+                f"{async_probes} async L3 probe(s) inflight"
             )
 
     @on_runtime
@@ -1836,6 +2113,7 @@ class KVTaskEngine(KVTaskManager):
         check, so a retry after the first call makes progress rather than
         racing newly admitted sessions.
         """
+        self._drain_async_prefetch_probes()
         # Planning admission and the drain check must be serialized with
         # invalidation, including the handoff from a plan to its task record.
         with self.cache_engine._cache_tree_lock:
