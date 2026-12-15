@@ -766,9 +766,9 @@ class FlexKVConnector:
         lookup_error: Optional[Exception] = None
 
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
-            tids_np = np.asarray(token_ids, dtype=np.int64)
-            mask_np = self._as_numpy_mask(token_mask)
             try:
+                tids_np = np.asarray(token_ids, dtype=np.int64)
+                mask_np = self._as_numpy_mask(token_mask)
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
                 res = self.kv_manager.get_match(
@@ -778,26 +778,35 @@ class FlexKVConnector:
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=self._cache_namespace(namespace),
                 )
+                if res is None:
+                    fkv_task_id = -1
+                    hit_length = 0
+                else:
+                    fkv_task_id, matched_mask = res
+                    hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
             except Exception as exc:  # noqa: BLE001
-                lookup_error = exc
-                res = None
-            if res is None:
+                if fkv_task_id >= 0:
+                    try:
+                        self.kv_manager.cancel([fkv_task_id])
+                    except Exception:  # noqa: BLE001
+                        pass
                 fkv_task_id = -1
                 hit_length = 0
-            else:
-                fkv_task_id, matched_mask = res
-                hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
+                lookup_error = exc
 
+        lookup_failed = lookup_error is not None
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 {
                     "task_id": fkv_task_id,
                     "hit": hit_length,
+                    "failed": lookup_failed,
                 },
                 channel=FlexKVScatterChannel.LOOKUP,
             )
             fkv_task_id = payload["task_id"]
             hit_length = payload["hit"]
+            lookup_failed = bool(payload.get("failed", False))
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:
@@ -830,8 +839,8 @@ class FlexKVConnector:
         # Decide what to do with the held task. Three cases:
         #   1. hit_length > 0 and rid given → stash for retrieve_kv later.
         #   2. hit_length > 0 and rid is None → cancel; caller can't use it.
-        #   3. hit_length == 0 → no work to do; FlexKV already marked the
-        #      empty graph COMPLETED inside get_match, cancel would warn.
+        #   3. hit_length == 0 → release immediately so token_ids / return_mask
+        #      do not sit in KVTaskEngine._terminal_tasks for 1800 s.
         if hit_length > 0 and rid is not None and fkv_task_id >= 0:
             # SGLang can call match_prefix more than once for the same request
             # before init_load_back consumes the held lookup.  Replacing the
@@ -861,13 +870,18 @@ class FlexKVConnector:
             self._pending_lookup_contexts[rid] = context
             # The held GET has pinned its CPU prefix; transfer the result lease.
             self._release_prefetch_result(rid)
-        elif hit_length > 0 and fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
+        elif fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
 
         if rid is not None:
             self._release_prefetch_result(rid)
-        return fkv_task_id, hit_length
+        if lookup_failed:
+            return (-1, 0)
+        # Return an exact plain ``tuple``: release builds cythonize this module
+        # with ``annotation_typing=True``, which enforces ``PyTuple_CheckExact``
+        # on ``-> Tuple[int, int]`` and rejects tuple subclasses.
+        return (fkv_task_id, hit_length)
 
     def lookup_kv_batch(
         self,
@@ -904,11 +918,20 @@ class FlexKVConnector:
                     )
                     raw_hit = int(matched.sum()) if matched is not None else 0
                     hit = raw_hit // self.page_size * self.page_size
-                    if task_id >= 0 and raw_hit > 0 and hit == 0:
+                    if task_id >= 0 and hit == 0:
+                        # Zero-hit lookups are never stashed in _pending_lookups;
+                        # release immediately so token_ids / return_mask do not
+                        # sit in KVTaskEngine._terminal_tasks for 1800 s.
                         self.kv_manager.cancel([task_id])
                     if task_id < 0:
                         hit = 0
                 except Exception as exc:  # noqa: BLE001
+                    if task_id >= 0:
+                        try:
+                            self.kv_manager.cancel([task_id])
+                        except Exception:  # noqa: BLE001
+                            pass
+                    task_id, hit = -1, 0
                     error = str(exc)
                 results.append((rid, task_id, hit, error))
 
@@ -940,6 +963,9 @@ class FlexKVConnector:
                 self._pending_lookups[rid] = task_id
                 self._pending_lookup_contexts[rid] = context
             self._release_prefetch_result(rid)
+            if error:
+                task_id, hit = -1, 0
+            # Exact plain ``tuple`` for Cython ``PyTuple_CheckExact`` safety.
             hits.append((task_id, hit))
         return hits
 
@@ -979,6 +1005,37 @@ class FlexKVConnector:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
         if context is not None:
+            context.operation = "load"
+            self._log_cache_op(
+                context,
+                "complete",
+                "cancelled",
+                reason="lookup_released",
+            )
+
+    def release_pending_batch(self, rids: Sequence[str]) -> None:
+        """Batch-cancel unconsumed pending lookups in a single ``kv_manager.cancel`` call."""
+        if not rids:
+            return
+        prepared_map = getattr(self, "_prepared_layerwise_loads", None)
+        pending_ctx_map = getattr(self, "_pending_lookup_contexts", None)
+        task_ids: List[int] = []
+        contexts: List[Any] = []
+        for rid in rids:
+            if prepared_map is not None and rid in prepared_map:
+                self.release_pending(rid)
+                continue
+            fkv_task_id = self._pending_lookups.pop(rid, -1)
+            if fkv_task_id >= 0:
+                task_ids.append(fkv_task_id)
+            if pending_ctx_map is not None:
+                ctx = pending_ctx_map.pop(rid, None)
+                if ctx is not None:
+                    contexts.append(ctx)
+        if task_ids and self._sync_ctx.is_sync_leader:
+            assert self.kv_manager is not None
+            self.kv_manager.cancel(task_ids)
+        for context in contexts:
             context.operation = "load"
             self._log_cache_op(
                 context,
