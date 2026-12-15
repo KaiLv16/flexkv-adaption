@@ -18,7 +18,7 @@ import threading
 import time
 from functools import partial, wraps
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable, Union
+from typing import Any, List, Tuple, Optional, Dict, Callable, Union
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -1174,6 +1174,15 @@ class GlobalCacheEngine:
                     engine.mempool.num_free_blocks
                 )
 
+    @staticmethod
+    def _with_ignore_remote(strategy: CacheStrategy) -> CacheStrategy:
+        return CacheStrategy(
+            ignore_gpu=bool(getattr(strategy, "ignore_gpu", False)),
+            ignore_ssd=bool(getattr(strategy, "ignore_ssd", False)),
+            ignore_remote=True,
+            ignore_gds=bool(getattr(strategy, "ignore_gds", False)),
+        )
+
     @_synchronized_cache_tree
     def get(self,
             request_id: int,
@@ -2291,12 +2300,19 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
         assert self.remote_cache_engine is not None
 
+        defer_remote_dedup = bool(
+            getattr(self.remote_cache_engine, "defers_put_dedup_to_worker", False)
+        )
+        match_strategy = (
+            self._with_ignore_remote(temp_cache_strategy)
+            if defer_remote_dedup else temp_cache_strategy
+        )
         if self.index_accel:
             cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote_accel(
-                sequence_meta, temp_cache_strategy=temp_cache_strategy, is_get=False)
+                sequence_meta, temp_cache_strategy=match_strategy, is_get=False)
         else:
             cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote(
-                sequence_meta, temp_cache_strategy=temp_cache_strategy)
+                sequence_meta, temp_cache_strategy=match_strategy)
         # PUT sources must be addresses in this process's registered host
         # buffers. A hierarchical match may select a peer node, which is a
         # valid GET source but cannot back local H2DISK/H2REMOTE writes -- and
@@ -2333,7 +2349,7 @@ class GlobalCacheEngine:
 
         if fragment12_num_blocks == 0:
             all_tiers_ready = fragment2_num_blocks == 0 and fragment3_num_blocks == 0
-            if all_tiers_ready or not self.use_mooncake_store_backend:
+            if all_tiers_ready or not (self.use_mooncake_store_backend or defer_remote_dedup):
                 return PutTransferPlan.empty(
                     already_cached=all_tiers_ready and len(gpu_block_ids) > 0
                     and not self.swa_op_constructor.enabled
@@ -2341,14 +2357,17 @@ class GlobalCacheEngine:
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
 
-        fragment12_cpu_blocks = self.cpu_cache_engine.take(
-            num_required_blocks=fragment12_num_blocks,
-            protected_node=cpu_matched_result.last_node,
-            strict=False
-        )
-        if len(fragment12_cpu_blocks) < fragment12_num_blocks:
-            self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
-            return self._empty_put_return(request_id)
+        if fragment12_num_blocks > 0:
+            fragment12_cpu_blocks = self.cpu_cache_engine.take(
+                num_required_blocks=fragment12_num_blocks,
+                protected_node=cpu_matched_result.last_node,
+                strict=False
+            )
+            if len(fragment12_cpu_blocks) < fragment12_num_blocks:
+                self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
+                return self._empty_put_return(request_id)
+        else:
+            fragment12_cpu_blocks = np.array([], dtype=np.int64)
         put_to_ssd = False
         if enable_ssd and fragment2_num_blocks > 0:
             fragment2_ssd_blocks = self.ssd_cache_engine.take(
@@ -2485,7 +2504,7 @@ class GlobalCacheEngine:
                 transfer_graph.add_dependency(op_h2remote.op_id, op_d2h.op_id)
 
         if op_d2h is None:
-            assert self.use_mooncake_store_backend
+            assert self.use_mooncake_store_backend or defer_remote_dedup
             if op_h2disk is not None:
                 finished_ops_ids.append(op_h2disk.op_id)
             if op_h2remote is not None:

@@ -508,6 +508,9 @@ class TransferWorkerBase(ABC):
         return WorkerTransferResult(
             transfer_op_id=transfer_op.transfer_op_id,
             block_results=block_results,
+            transferred_bytes=(
+                transfer_size if transfer_op.transfer_type == TransferType.H2REMOTE else None
+            ),
         )
 
     def get_transfer_block_ids(self,

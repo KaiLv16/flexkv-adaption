@@ -254,6 +254,15 @@ class MooncakeStoreConfig:
         )
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if raw in ("0", "1"):
+        return raw == "1"
+    raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -584,10 +593,18 @@ class MooncakeStoreClient:
         buffer_ptrs: list[int],
         buffer_sizes: list[int],
     ) -> List[bool]:
+        return self.batch_put_with_written(key_strs, buffer_ptrs, buffer_sizes)[0]
+
+    def batch_put_with_written(
+        self,
+        key_strs: list[str],
+        buffer_ptrs: list[int],
+        buffer_sizes: list[int],
+    ) -> Tuple[List[bool], List[bool]]:
         self._ensure_setup()
         self._validate_buffers(key_strs, buffer_ptrs, buffer_sizes)
         if not key_strs:
-            return []
+            return [], []
 
         exist_results = self.batch_exists_impl(key_strs)
         flexkv_logger.info(f"[MooncakeStoreClient] batch_put exist_results: {exist_results}")
@@ -596,6 +613,7 @@ class MooncakeStoreClient:
         set_buffer_sizes = []
         set_indices = []
         set_results = [-1] * len(key_strs)
+        written_mask = [False] * len(key_strs)
         total_size = 0
         for i in range(len(key_strs)):
             if exist_results[i] != 1:
@@ -618,8 +636,11 @@ class MooncakeStoreClient:
                 f"{len(set_keys)} keys put in {end_time - start_time:.2f} seconds"
             )
             for i in range(len(set_indices)):
-                set_results[set_indices[i]] = put_results[i]
-        return self._check_success(set_results, is_set_operate=True)
+                orig_idx = set_indices[i]
+                set_results[orig_idx] = put_results[i]
+                if put_results[i] == 0:
+                    written_mask[orig_idx] = True
+        return self._check_success(set_results, is_set_operate=True), written_mask
 
     def get(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
         """Read a KV block from the store."""
@@ -844,6 +865,9 @@ class MooncakeStoreCacheEngine:
 
     # Special sentinel returned in matched_pos so the GET path can branch.
     MATCHED_POS = "global"
+    # Opt-in backend capability: background batch_put() runs batch_exists_impl()
+    # async, so PUT planning skips synchronous remote.match() when enabled.
+    defers_put_dedup_to_worker: bool = False
 
     def __init__(
         self,
@@ -876,9 +900,13 @@ class MooncakeStoreCacheEngine:
         self.mooncake_store_client = MooncakeStoreClient(
             mooncake_store_config, query_only=True
         )
+        self.defers_put_dedup_to_worker = _parse_bool_env(
+            "FLEXKV_DEFER_REMOTE_PUT_DEDUP", False
+        )
 
         flexkv_logger.info(
-            f"[MooncakeStoreCacheEngine] swa_enabled={self._swa_enabled}"
+            f"[MooncakeStoreCacheEngine] swa_enabled={self._swa_enabled}, "
+            f"defers_put_dedup_to_worker={self.defers_put_dedup_to_worker}"
         )
 
     @property

@@ -1117,6 +1117,19 @@ class MooncakeStoreBackend(StorageBackend):
             "MooncakeStoreBackend reports per-block results; the worker must "
             "call transfer_blocks")
 
+    def _put_with_written(self, keys, pointers, sizes):
+        put_with_written = getattr(self.mooncake_client, "batch_put_with_written", None)
+        if callable(put_with_written):
+            results, written = put_with_written(keys, pointers, sizes)
+            if len(written) != len(keys):
+                raise ValueError(
+                    "Mooncake written count does not match transfer block count: "
+                    f"written={len(written)}, blocks={len(keys)}"
+                )
+            return results, written
+        results = self.mooncake_client.batch_put(keys, pointers, sizes)
+        return results, results
+
     def try_transfer_batch(self, worker, ops):
         """Issue one SDK request for independent whole-page transfers."""
         direction = ops[0].transfer_type
@@ -1143,25 +1156,32 @@ class MooncakeStoreBackend(StorageBackend):
         if direction == TransferType.H2REMOTE:
             if len(set(keys)) != len(keys):
                 return []
-            call = self.mooncake_client.batch_put
-        else:
-            if len(set(pointers)) != len(pointers):
-                return []
-            call = self.mooncake_client.batch_get
+        elif len(set(pointers)) != len(pointers):
+            return []
 
         # Once submitted, do not replay a potentially partial operation.
         try:
-            flags = tuple(bool(ok) for ok in call(keys, pointers, sizes))
+            if direction == TransferType.H2REMOTE:
+                outcomes, moved = self._put_with_written(keys, pointers, sizes)
+            else:
+                outcomes = self.mooncake_client.batch_get(keys, pointers, sizes)
+                moved = outcomes
+            flags = tuple(bool(ok) for ok in outcomes)
             if len(flags) != len(keys):
                 raise RuntimeError("Mooncake returned an incorrect number of block results")
         except Exception:
             flexkv_logger.exception("Mooncake batched transfer failed")
             flags = (False,) * len(keys)
+            moved = flags
         results = []
         offset = 0
         for count in counts:
-            results.append(flags[offset:offset + count])
-            offset += count
+            end = offset + count
+            num_bytes = sum(
+                size for size, ok in zip(sizes[offset:end], moved[offset:end]) if ok
+            )
+            results.append((flags[offset:end], num_bytes))
+            offset = end
         return results
 
     def transfer_blocks(
@@ -1186,6 +1206,7 @@ class MooncakeStoreBackend(StorageBackend):
         """
         expected = int(op.valid_block_num)
         sizes: List[int] = []
+        moved_mask: Optional[Tuple[bool, ...]] = None
         try:
             ptrs, sizes, keys = self._keys_and_ptrs(
                 op, src_block_ids, dst_block_ids)
@@ -1194,7 +1215,8 @@ class MooncakeStoreBackend(StorageBackend):
                     "Mooncake key count does not match transfer block count: "
                     f"keys={len(keys)}, blocks={expected}")
             if op.transfer_type == TransferType.H2REMOTE:
-                results = self.mooncake_client.batch_put(keys, ptrs, sizes)
+                results, written = self._put_with_written(keys, ptrs, sizes)
+                moved_mask = tuple(bool(w) for w in written)
                 verb = "put"
             elif op.transfer_type == TransferType.REMOTE2H:
                 results = self.mooncake_client.batch_get(keys, ptrs, sizes)
@@ -1213,6 +1235,8 @@ class MooncakeStoreBackend(StorageBackend):
                     "Mooncake result count does not match transfer block "
                     f"count: results={len(results)}, blocks={expected}")
             block_results = tuple(bool(ok) for ok in results)
+            if moved_mask is None:
+                moved_mask = block_results
             if not all(block_results):
                 failed = [i for i, ok in enumerate(block_results) if not ok]
                 flexkv_logger.warning(
@@ -1227,8 +1251,10 @@ class MooncakeStoreBackend(StorageBackend):
                 exc_info=True,
             )
             block_results = (False,) * expected
-        # Bytes actually moved, not the batch's nominal size: a miss transfers
-        # nothing, and counting it inflates the bandwidth the trace reports.
+            moved_mask = (False,) * expected
+        # Bytes actually moved, not the batch's nominal size: a miss or an
+        # already-present H2REMOTE key transfers nothing, and counting it
+        # inflates the bandwidth the trace reports.
         moved = sum(
-            size for size, ok in zip(sizes, block_results) if ok)
+            size for size, ok in zip(sizes, moved_mask) if ok)
         return block_results, moved

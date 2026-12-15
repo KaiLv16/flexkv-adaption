@@ -13,6 +13,7 @@ class WorkerTransferResult:
 
     transfer_op_id: int
     block_results: Optional[Tuple[bool, ...]] = None
+    transferred_bytes: Optional[int] = None
 
 
 @dataclass

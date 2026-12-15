@@ -1020,9 +1020,11 @@ class TransferEngine:
                                 op_succeeded = True
                                 metrics = None
                                 block_results = None
+                                transferred_bytes = None
                                 if isinstance(payload, WorkerTransferResult):
                                     op_id = payload.transfer_op_id
                                     block_results = payload.block_results
+                                    transferred_bytes = payload.transferred_bytes
                                 elif isinstance(payload, tuple):
                                     if len(payload) >= 3:
                                         first, op_succeeded, metrics = (
@@ -1032,6 +1034,7 @@ class TransferEngine:
                                     if isinstance(first, WorkerTransferResult):
                                         op_id = first.transfer_op_id
                                         block_results = first.block_results
+                                        transferred_bytes = first.transferred_bytes
                                     else:
                                         op_id = first
                                 else:
@@ -1055,6 +1058,10 @@ class TransferEngine:
                                     parent_op = self.op_id_to_op[parent_op_id]
                                     self._merge_block_results(
                                         parent_op, child_op.block_results)
+                                    if transferred_bytes is not None:
+                                        parent_op.transferred_bytes = (
+                                            (parent_op.transferred_bytes or 0) + transferred_bytes
+                                        )
                                     # Slowest replica wins: the parent is not
                                     # complete until every PP sibling lands, so
                                     # its duration is the max, not whichever
@@ -1069,6 +1076,8 @@ class TransferEngine:
                                 else:
                                     op = self.op_id_to_op[op_id]
                                     self._merge_block_results(op, block_results)
+                                    if transferred_bytes is not None:
+                                        op.transferred_bytes = transferred_bytes
                                     timing = self._emit_xfer_trace(op_id, metrics)
                                     self._accumulate_timing(op, timing)
                                     op.pending_count -= 1
@@ -1323,7 +1332,7 @@ class TransferEngine:
             op_id=op.op_id,
             transfer_type=transfer_type_str,
             num_blocks=num_blocks,
-            num_bytes=num_bytes,
+            num_bytes=num_bytes if op.transferred_bytes is None else op.transferred_bytes,
             block_results=op.block_results,
             wait_ms=timing[0] if timing is not None else 0.0,
             xfer_ms=timing[1] if timing is not None else 0.0,

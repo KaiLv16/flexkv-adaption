@@ -15,6 +15,7 @@ from torch.multiprocessing import Queue as MPQueue
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.storage import KVCacheLayout
+from flexkv.common.transfer import TransferType
 from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_tensor
 from flexkv.transfer.backends import MooncakeStoreBackend, StorageBackend
 from flexkv.transfer.geometry import ChunkStrides, EdgeGeometry, HostSide
@@ -94,15 +95,19 @@ class CPURemoteTransferWorker(TransferWorkerBase):
         end_ns = time.perf_counter_ns()
         end = time.time()
         completions = {}
-        for op, flags in zip(ops, results):
+        for op, (flags, num_bytes) in zip(ops, results):
             try:
                 self._log_transfer_performance(
-                    op, sum(flags) * self._backend.bytes_per_block, start, end
+                    op, num_bytes, start, end
                 )
             except Exception:
                 flexkv_logger.exception("Failed to log Mooncake batch member %s", op.transfer_op_id)
             completions[op.transfer_op_id] = (
-                WorkerTransferResult(transfer_op_id=op.transfer_op_id, block_results=flags),
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=flags,
+                    transferred_bytes=num_bytes if op.transfer_type == TransferType.H2REMOTE else None,
+                ),
                 start_ns,
                 end_ns,
             )
