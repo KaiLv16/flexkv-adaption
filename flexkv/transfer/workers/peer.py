@@ -60,10 +60,10 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         remote_kv_layout: KVCacheLayout,
         dtype: torch.dtype,
         cache_config: CacheConfig,
-        ssd_kv_layout: KVCacheLayout = None,
-        ssd_files: Dict[int, List[str]] = None,  # ssd_device_id -> file_paths
+        ssd_kv_layout: Optional[KVCacheLayout] = None,
+        ssd_files: Optional[Dict[int, List[str]]] = None,  # ssd_device_id -> file_paths
         num_blocks_per_file: int = 0,
-        mooncake_config_path: str = None,
+        mooncake_config_path: Optional[str] = None,
     ):
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         self._pin_op_buffer()
@@ -964,7 +964,7 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         self.node_metas[self.redis_meta_client.get_node_id()] = node_meta_info
         flexkv_logger.info(f"Registered node {self.redis_meta_client.get_node_id()} to Redis.")
 
-    def unregist_node_meta(self, node_id: int = None) -> None:
+    def unregist_node_meta(self, node_id: Optional[int] = None) -> None:
         self.redis_meta_client.unregist_node_meta(self.redis_meta_client.get_node_id())
         flexkv_logger.info(f"Unregistered node {self.redis_meta_client.get_node_id()} from Redis.")
 

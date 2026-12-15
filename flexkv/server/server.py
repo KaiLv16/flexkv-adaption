@@ -127,7 +127,7 @@ class KVServerHandle:
             return self.process.poll() is None
         return self.process.is_alive()
 
-    def _join(self, timeout: float = None) -> None:
+    def _join(self, timeout: Optional[float] = None) -> None:
         """Wait for the process to finish (compatible with both Process and Popen)."""
         if isinstance(self.process, subprocess.Popen):
             with suppress(subprocess.TimeoutExpired):

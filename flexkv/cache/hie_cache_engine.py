@@ -124,7 +124,7 @@ class HierarchyLRCacheEngine:
     def _alloc_swa_slot(self, protected_node=None) -> int:
         return -1
 
-    def _free_unmounted_swa_slot(self, slot: int) -> None:
+    def _free_unmounted_swa_slot(self, slot: Optional[int]) -> None:
         if self.swa_pool is None or slot is None or slot < 0:
             return
         self.swa_pool.free(int(slot))

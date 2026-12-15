@@ -766,7 +766,7 @@ def add_virtual_op_for_multiple_finished_ops(
     return graph, op.op_id
 
 
-def split_layer_spans(num_layers: int, gran: int) -> List[Tuple[int, int]]:
+def split_layer_spans(num_layers: int, gran: Optional[int]) -> List[Tuple[int, int]]:
     """Split ``[0, num_layers)`` into ``(start, count)`` spans of size ``gran``.
 
     ``gran <= 0`` is the historical whole-KV path: a single span whose count

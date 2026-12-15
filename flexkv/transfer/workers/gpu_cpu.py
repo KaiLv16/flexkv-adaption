@@ -1276,7 +1276,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         swa_gpu_block_ids: Optional[torch.Tensor],
         counter_id: int,
         layer_id: int = 0,
-        layer_granularity: int = -1,
+        layer_granularity: Optional[int] = -1,
     ) -> None:
         """One H2D transfer, launched and notified one original layer at a time.
 

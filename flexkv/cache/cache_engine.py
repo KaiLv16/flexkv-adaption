@@ -957,7 +957,7 @@ class GlobalCacheEngine:
     access within the CPU or SSD tier.
     """
 
-    def __init__(self, cache_config: CacheConfig, model_config: ModelConfig, redis_meta: RedisMeta = None,
+    def __init__(self, cache_config: CacheConfig, model_config: ModelConfig, redis_meta: Optional[RedisMeta] = None,
                  event_collector: Optional[KVEventCollector] = None):
         # pybind releases the GIL around radix match/insert/evict. Protect the
         # tree across planning and callback-time rematch+insert transactions.
@@ -1402,7 +1402,7 @@ class GlobalCacheEngine:
             dp_client_id=dp_client_id,
             staged_predecessors=skip_ops,
         )
-        return transfer_graph, h2d_ops[-1].op_id, cpu_blocks
+        return transfer_graph, h2d_ops[len(h2d_ops) - 1].op_id, cpu_blocks
 
     @staticmethod
     def _build_get_h2d_ops(transfer_graph: TransferOpGraph,
@@ -3499,7 +3499,7 @@ class GlobalCacheEngine:
     _SWA_GPU_PLACEHOLDER = np.array([0], dtype=np.int64)
 
     @_synchronized_cache_tree
-    def _swa_release_load_lock(self, node, staging_slot: int = -1, engine=None) -> None:
+    def _swa_release_load_lock(self, node, staging_slot: Optional[int] = -1, engine=None) -> None:
         """SWA H2D completion callback: release the source pin and free any
         transient CPU staging slot.
 
@@ -3668,5 +3668,6 @@ class GlobalCacheEngine:
         if len(mask_idx) == 0:
             return 0, 0
         start_idx = mask_idx[0].item() // self.tokens_per_block
-        end_idx = mask_idx[-1].item() // self.tokens_per_block
+        # Explicit last index: release builds cythonize with wraparound=False.
+        end_idx = mask_idx[len(mask_idx) - 1].item() // self.tokens_per_block
         return start_idx, end_idx + 1

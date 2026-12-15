@@ -148,7 +148,7 @@ class KVTaskManager:
                  model_config: ModelConfig,
                  cache_config: CacheConfig,
                  gpu_register_port: Optional[str] = None,
-                 redis_meta: RedisMeta = None,
+                 redis_meta: Optional[RedisMeta] = None,
                  event_collector: Optional[KVEventCollector] = None,
                  ):
         if not cache_config.enable_cpu:
@@ -677,7 +677,8 @@ class KVTaskManager:
         if true_idx.size == 0:
             return
         start = int(true_idx[0])
-        orig_end = int(true_idx[-1]) + 1
+        # Explicit last index: release builds cythonize with wraparound=False.
+        orig_end = int(true_idx[true_idx.size - 1]) + 1
         tpb = self.cache_config.tokens_per_block
         end = min(start + num_success_blocks * tpb, orig_end, mask.shape[0])
         new_mask = np.zeros_like(mask, dtype=np.bool_)

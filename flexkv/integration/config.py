@@ -582,8 +582,8 @@ class FlexKVConfig:
         page_size: int = 64,
         tp_rank: int = 0,
         pp_rank: int = 0,
-        dp_rank: int = 0,
-        attn_cp_rank: int = 0,
+        dp_rank: Optional[int] = 0,
+        attn_cp_rank: Optional[int] = 0,
     ) -> RankInfo:
         """Populate ``self.model_config`` / ``self.cache_config`` from a
         sglang ModelConfig + ServerArgs and return the per-worker

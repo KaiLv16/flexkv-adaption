@@ -2696,7 +2696,8 @@ class FlexKVConnector:
             return None
         unmapped = (~mapped).nonzero(as_tuple=False)
         if unmapped.numel() > 0:
-            swa_indices = swa_indices[int(unmapped[-1].item()) + 1 :]
+            # Explicit last index: release builds cythonize with wraparound=False.
+            swa_indices = swa_indices[int(unmapped[unmapped.shape[0] - 1].item()) + 1 :]
         if swa_indices.numel() == 0:
             return None
         if not bool((swa_indices > 0).all()):
