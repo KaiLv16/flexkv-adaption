@@ -1360,6 +1360,36 @@ class FlexKVConnector:
             )
         return list(payload)
 
+    @staticmethod
+    def _filter_slot_mapping_by_mask(
+        kv_indices: torch.Tensor, unmatched_mask: Any
+    ) -> Tuple[torch.Tensor, int]:
+        """Select GPU slot indices matching ``unmatched_mask`` without GPU bool-mask scan.
+
+        ``GlobalCacheEngine.put`` and ``RadixShmemCacheEngine.put`` always emit
+        a single contiguous True span ``[mask_lo:mask_hi]``.  Detecting that
+        span on CPU via ``np.flatnonzero`` turns the hot path into an O(1)
+        zero-copy slice view ``kv_indices[first:last]`` and avoids transferring
+        an O(prompt_len) bool mask to the device and launching a GPU
+        ``nonzero()`` + stream sync.  Arbitrary non-contiguous masks fall back
+        to integer-index selection with bit-for-bit identical output.
+        """
+        mask_np = np.asarray(unmatched_mask, dtype=np.bool_)
+        nz = np.flatnonzero(mask_np)
+        count = int(nz.size)
+        if count == 0:
+            return kv_indices[:0], 0
+        first = int(nz[0])
+        last = int(nz[count - 1]) + 1
+        if last - first == count:
+            return kv_indices[first:last], count
+        idx_tensor = torch.from_numpy(nz.astype(np.int64, copy=False))
+        if getattr(kv_indices, "is_cuda", False):
+            idx_tensor = idx_tensor.to(device=kv_indices.device)
+        if hasattr(kv_indices, "index_select"):
+            return kv_indices.index_select(0, idx_tensor), count
+        return kv_indices[idx_tensor], count
+
     def store_kv(
         self,
         rid: str,
@@ -1465,7 +1495,9 @@ class FlexKVConnector:
                     with self._store_profile_scope(
                         "flexkv.connector.store.filter_slot_mapping"
                     ):
-                        filtered = kv_indices[unmatched_mask]
+                        filtered, unmatched_count = self._filter_slot_mapping_by_mask(
+                            kv_indices, unmatched_mask
+                        )
                     with self._store_profile_scope(
                         "flexkv.connector.store.slot_mapping_to_cpu"
                     ):
@@ -1555,10 +1587,9 @@ class FlexKVConnector:
                     "[FlexKV] invalid cross-node store mask: "
                     f"mask_len={len(mask_list)}, slot_len={len(kv_indices)}"
                 )
-            unmatched_mask = torch.as_tensor(
-                mask_list, dtype=torch.bool, device=kv_indices.device
+            filtered, _ = self._filter_slot_mapping_by_mask(
+                kv_indices, mask_list
             )
-            filtered = kv_indices[unmatched_mask]
             self._send_slot_mapping_to_remote(
                 fkv_task_id, self._to_cpu_int64(filtered)
             )
