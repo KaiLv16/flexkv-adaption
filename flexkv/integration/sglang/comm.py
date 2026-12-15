@@ -406,10 +406,10 @@ class FlexKVComm:
         dist.all_reduce(extrema, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
         return torch.equal(extrema[:2], ~extrema[2:])
 
-    def barrier(self) -> None:
+    def barrier(self, *, skip_cp: bool = False) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.barrier(group=self.attn_tp_cpu_group)
-        if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
+        if not skip_cp and self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.barrier(group=self.attn_cp_cpu_group)
         if self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_barrier_p2p()
