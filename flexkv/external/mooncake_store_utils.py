@@ -17,6 +17,7 @@ Three public objects are exposed:
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -590,7 +591,10 @@ class MooncakeStoreClient:
             return []
 
         exist_results = self.batch_exists_impl(key_strs)
-        flexkv_logger.info(f"[MooncakeStoreClient] batch_put exist_results: {exist_results}")
+        if flexkv_logger.is_enabled_for(logging.DEBUG):
+            flexkv_logger.debug(
+                "[MooncakeStoreClient] batch_put exist_results: %s", exist_results
+            )
         set_keys = []
         set_buffer_ptrs = []
         set_buffer_sizes = []
@@ -613,10 +617,12 @@ class MooncakeStoreClient:
                 set_keys, set_buffer_ptrs, set_buffer_sizes
             )
             end_time = time.perf_counter()
-            flexkv_logger.info(
-                f"[MooncakeStoreClient] batch_put: "
-                f"{len(set_keys)} keys put in {end_time - start_time:.2f} seconds"
-            )
+            if flexkv_logger.is_enabled_for(logging.DEBUG):
+                flexkv_logger.debug(
+                    "[MooncakeStoreClient] batch_put: %d keys put in %.2f seconds",
+                    len(set_keys),
+                    end_time - start_time,
+                )
             for i in range(len(set_indices)):
                 set_results[set_indices[i]] = put_results[i]
         return self._check_success(set_results, is_set_operate=True)
@@ -726,7 +732,10 @@ class MooncakeStoreClient:
         """
         self._ensure_setup()
         exit_results = self.batch_exists_impl(keys_strs)
-        flexkv_logger.info(f"[MooncakeStoreClient] batch_exists, exit_results: {exit_results}")
+        if flexkv_logger.is_enabled_for(logging.DEBUG):
+            flexkv_logger.debug(
+                "[MooncakeStoreClient] batch_exists, exit_results: %s", exit_results
+            )
         for i in range(len(keys_strs)):
             if exit_results[i] != 1:
                 return i
