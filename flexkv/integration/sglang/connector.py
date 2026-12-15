@@ -581,6 +581,15 @@ class FlexKVConnector:
             or (GLOBAL_CONFIG_FROM_ENV.enable_radixshmem
                 and _radixshmem_distributed(self.model_config, self.cache_config))
         )
+        self._prefetch_wait_s = None
+        if (
+            self._prefetch_enabled
+            and self.cache_config.use_mooncake_store_backend
+            and not self._chunked_prefetch
+        ):
+            self._prefetch_wait_s = float(os.environ.get("FLEXKV_L3_PREFETCH_WAIT_S", "1"))
+            if not math.isfinite(self._prefetch_wait_s) or self._prefetch_wait_s < 0:
+                raise ValueError("FLEXKV_L3_PREFETCH_WAIT_S must be finite and nonnegative")
         self._shutdown_done = False
 
         # Keep FlexKV lifecycle self-contained (avoid scattering hooks in
@@ -2322,6 +2331,18 @@ class FlexKVConnector:
                         )
                     else:
                         loaded_tokens = int(np.count_nonzero(return_mask))
+            if not done and self._prefetch_wait_s is not None:
+                context = self._prefetch_contexts[rid]
+                elapsed_s = (time.perf_counter_ns() - context.start_ns) / 1e9
+                if elapsed_s >= self._prefetch_wait_s:
+                    # Stop gating admission. The engine keeps any submitted
+                    # graph's Host buffers pinned until the writers drain.
+                    try:
+                        self.kv_manager.cancel([task_id])
+                    except Exception:
+                        logger.exception("FlexKV timed-out prefetch cancellation failed")
+                    done = True
+                    status = KVResponseStatus.TIMEOUT.value
         if _exchange is not None:
             payload = _exchange({"done": done, "status": status, "loaded_tokens": loaded_tokens})
             done, status, loaded_tokens = payload["done"], payload["status"], payload["loaded_tokens"]

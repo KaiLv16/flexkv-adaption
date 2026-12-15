@@ -342,7 +342,7 @@ class KVTaskManager:
         task = self.tasks.get(prefetch_id)
         if task is None or task.task_type != TaskType.PREFETCH:
             return None
-        if task.task_end_op_finished or task.status in (
+        if task.cancel_requested or task.task_end_op_finished or task.status in (
                 TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             return None
         if not any(op.transfer_type == TransferType.DISK2H

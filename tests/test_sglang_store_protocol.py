@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+import flexkv.integration.sglang.connector as connector_module
 from flexkv.common.request import KVResponse, KVResponseStatus
 from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector, StoreSubmissionUncertainError
@@ -201,6 +202,65 @@ def test_prefetch_completion_reports_partial_remote_prefix():
 
     assert connector.check_prefetch_progress("request") is True
     assert connector.pop_prefetch_loaded_tokens("request") == 192
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("cancel_fails", [False, True])
+def test_whole_prefetch_deadline_is_shared_and_prefers_completed_hits(monkeypatch, batched, cancel_fails):
+    def make_connector(leader):
+        connector = FlexKVConnector.__new__(FlexKVConnector)
+        connector._prefetch_enabled = True
+        connector._chunked_prefetch = False
+        connector._prefetch_wait_s = 1.0
+        connector._ongoing_prefetches = {"slow": 23, "hit": 24}
+        connector._prefetch_contexts = {
+            rid: SimpleNamespace(start_ns=0) for rid in connector._ongoing_prefetches
+        }
+        connector._prefetch_planned_tokens = {"slow": 32, "hit": 4}
+        connector._prefetch_loaded_tokens = {}
+        connector._log_cache_op = MagicMock()
+        connector._sync_ctx = SimpleNamespace(
+            is_sync_leader=leader, needs_sync=True, scatter=MagicMock()
+        )
+        connector.kv_manager = MagicMock()
+        return connector
+
+    def poll(connector):
+        keys = ["slow", "hit"]
+        if batched:
+            return connector.poll_prefetch_batch(keys)
+        return [connector.check_prefetch_progress(key) for key in keys]
+
+    leader = make_connector(True)
+    monkeypatch.setattr(connector_module.time, "perf_counter_ns", lambda: 999_999_999)
+    leader.kv_manager.try_wait.return_value = {}
+    leader._sync_ctx.scatter.side_effect = lambda payload, **_: payload
+    assert poll(leader) == [False, False]
+    leader.kv_manager.cancel.assert_not_called()
+
+    monkeypatch.setattr(connector_module.time, "perf_counter_ns", lambda: 1_000_000_000)
+    leader.kv_manager.try_wait.return_value = {
+        24: SimpleNamespace(status=KVResponseStatus.SUCCESS, return_mask=np.ones(4))
+    }
+    leader._sync_ctx.scatter.reset_mock()
+    if cancel_fails:
+        leader.kv_manager.cancel.side_effect = RuntimeError("could not send cancel")
+    assert poll(leader) == [True, True]
+    leader.kv_manager.cancel.assert_called_once_with([23])
+    assert leader._log_cache_op.call_args_list[0].args[2] == "timeout"
+
+    follower = make_connector(False)
+    follower._sync_ctx.scatter.side_effect = [
+        call.args[0] for call in leader._sync_ctx.scatter.call_args_list
+    ]
+    monkeypatch.setattr(connector_module.time, "perf_counter_ns", lambda: 0)
+    assert poll(follower) == [True, True]
+    follower.kv_manager.try_wait.assert_not_called()
+    follower.kv_manager.cancel.assert_not_called()
+    for connector in (leader, follower):
+        assert not connector._ongoing_prefetches and not connector._prefetch_contexts
+        assert connector.pop_prefetch_loaded_tokens("slow") == 0
+        assert connector.pop_prefetch_loaded_tokens("hit") == 4
 
 
 def test_duplicate_lookup_cancels_replaced_held_task():

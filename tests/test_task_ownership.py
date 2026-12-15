@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from flexkv.kvtask import KVTask, KVTaskEngine, KVTaskManager, TaskStatus, TaskType
-from flexkv.common.transfer import CompletedOp
+from flexkv.common.transfer import CompletedOp, TransferType
 
 pytestmark = pytest.mark.unit
 
@@ -75,6 +75,19 @@ def test_unlaunched_cancel_releases_immediately(status):
     engine._cancel_task(7)
     plan.abort.assert_called_once_with()
     assert engine.tasks == engine.prefetch_tasks == engine.graph_to_task == {}
+
+
+def test_cancelled_prefetch_cannot_be_inherited_while_draining():
+    engine, task, plan = engine_with_task(kind=TaskType.PREFETCH)
+    engine._gen_prefetch_key = Mock(return_value=19)
+    task.graph._op_map[1] = NS(transfer_type=TransferType.DISK2H)
+    assert engine._inflight_prefetch_task(task.token_ids) is task
+
+    engine.cancel_tasks([7])
+
+    assert engine._inflight_prefetch_task(task.token_ids) is None
+    assert engine.tasks[7] is task
+    plan.abort.assert_not_called()
 
 
 def test_terminal_response_wait_recycles_all_indexes():
