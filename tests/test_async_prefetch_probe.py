@@ -19,8 +19,10 @@ import pytest
 
 
 def _ensure_stub_modules():
-    """Install minimal stubs only when torch/nvtx/flexkv._C are unavailable."""
-    if "torch" not in sys.modules:
+    """Install minimal stubs only when torch/nvtx/flexkv.c_ext cannot be imported."""
+    try:
+        import torch  # noqa: F401
+    except (ImportError, OSError):
         torch_mod = types.ModuleType("torch")
         torch_mod.int64 = np.int64
         torch_mod.long = np.int64
@@ -36,9 +38,11 @@ def _ensure_stub_modules():
         torch_mod.dtype = object
 
         class _FakeTensor:
-            def __init__(self, data, device="cuda:0"):
+            def __init__(self, data, device="cpu"):
                 self._arr = np.asarray(data)
-                self.device = SimpleNamespace(type="cuda" if "cuda" in str(device) else "cpu")
+                self.device = SimpleNamespace(
+                    type="cuda" if "cuda" in str(device) else "cpu"
+                )
                 self.dtype = self._arr.dtype
                 self.ndim = self._arr.ndim
                 self.shape = self._arr.shape
@@ -57,7 +61,6 @@ def _ensure_stub_modules():
             def __getitem__(self, key):
                 if isinstance(key, slice):
                     return _FakeTensor(self._arr[key], device=self.device.type)
-                # Guard: boolean indexing on a GPU tensor would trigger D2H sync!
                 arr_key = key._arr if isinstance(key, _FakeTensor) else np.asarray(key)
                 if arr_key.dtype == np.bool_:
                     self.bool_indexed = True
@@ -74,12 +77,31 @@ def _ensure_stub_modules():
             def numpy(self):
                 return self._arr.copy()
 
+            def tolist(self):
+                return self._arr.tolist()
+
             def to(self, *args, **kwargs):
                 return _FakeTensor(self._arr.copy(), device=self.device.type)
+
+            def contiguous(self):
+                return _FakeTensor(
+                    np.ascontiguousarray(self._arr), device=self.device.type
+                )
 
         torch_mod.Tensor = _FakeTensor
         torch_mod.tensor = lambda data, dtype=None, device="cpu": _FakeTensor(
             np.asarray(data, dtype=dtype), device=device
+        )
+        torch_mod.empty = lambda *shape, dtype=None, device="cpu": _FakeTensor(
+            np.empty(shape, dtype=dtype or np.float32), device=device
+        )
+        torch_mod.cat = lambda tensors, dim=0: _FakeTensor(
+            np.concatenate([t._arr for t in tensors], axis=dim),
+            device=tensors[0].device.type,
+        )
+        torch_mod.arange = lambda *a, **kw: _FakeTensor(
+            np.arange(*a, dtype=kw.get("dtype", np.int64)),
+            device=kw.get("device", "cpu"),
         )
         torch_mod.from_numpy = lambda arr: _FakeTensor(arr, device="cpu")
         torch_mod.as_tensor = lambda data, dtype=None, device="cpu": _FakeTensor(
@@ -108,7 +130,9 @@ def _ensure_stub_modules():
         sys.modules["torch.multiprocessing"] = mp_mod
         sys.modules["torch.multiprocessing.reductions"] = red_mod
 
-    if "nvtx" not in sys.modules:
+    try:
+        import nvtx  # noqa: F401
+    except (ImportError, OSError):
         nvtx_mod = types.ModuleType("nvtx")
         nvtx_mod.push_range = lambda *a, **kw: None
         nvtx_mod.pop_range = lambda *a, **kw: None
@@ -118,15 +142,23 @@ def _ensure_stub_modules():
         nvtx_mod.annotate = lambda *a, **kw: (lambda fn: fn)
         sys.modules["nvtx"] = nvtx_mod
 
-    if "zmq" not in sys.modules:
+    try:
+        import zmq  # noqa: F401
+    except (ImportError, OSError):
         zmq_mod = types.ModuleType("zmq")
         zmq_mod.Context = object
         zmq_mod.SocketType = object
         zmq_mod.Socket = object
         sys.modules["zmq"] = zmq_mod
-    if "psutil" not in sys.modules:
+
+    try:
+        import psutil  # noqa: F401
+    except (ImportError, OSError):
         sys.modules["psutil"] = types.ModuleType("psutil")
-    if "sympy" not in sys.modules:
+
+    try:
+        import sympy  # noqa: F401
+    except (ImportError, OSError):
         sympy_mod = types.ModuleType("sympy")
         sympy_mod.__path__ = []
         assump = types.ModuleType("sympy.assumptions")
@@ -136,14 +168,22 @@ def _ensure_stub_modules():
         sys.modules["sympy"] = sympy_mod
         sys.modules["sympy.assumptions"] = assump
         sys.modules["sympy.assumptions.assume"] = assume
-    if sys.version_info < (3, 10) and "flexkv.transfer_manager" not in sys.modules:
-        tm_mod = types.ModuleType("flexkv.transfer_manager")
-        tm_mod.TransferManagerHandle = object
-        tm_mod.TransferManagerOnRemote = object
-        tm_mod.TransferManagerMultiNodeHandle = type("TransferManagerMultiNodeHandle", (), {})
-        sys.modules["flexkv.transfer_manager"] = tm_mod
 
-    if "flexkv.c_ext" not in sys.modules:
+    if sys.version_info < (3, 10):
+        try:
+            import flexkv.transfer_manager  # noqa: F401
+        except (ImportError, OSError, TypeError):
+            tm_mod = types.ModuleType("flexkv.transfer_manager")
+            tm_mod.TransferManagerHandle = object
+            tm_mod.TransferManagerOnRemote = object
+            tm_mod.TransferManagerMultiNodeHandle = type(
+                "TransferManagerMultiNodeHandle", (), {}
+            )
+            sys.modules["flexkv.transfer_manager"] = tm_mod
+
+    try:
+        import flexkv.c_ext  # noqa: F401
+    except (ImportError, OSError):
         c_ext = types.ModuleType("flexkv.c_ext")
         c_ext.TransferType = SimpleNamespace(
             H2D=0, D2H=1, DISK2H=2, H2DISK=3, REMOTE2H=4, H2REMOTE=5,
@@ -157,19 +197,21 @@ def _ensure_stub_modules():
         c_ext.CRadixTreeIndex = object
         c_ext.CRadixNode = object
         c_ext.CMatchResult = object
-        c_ext.Hasher = lambda: SimpleNamespace(reset=lambda: None, update=lambda *a: None, digest=lambda: 0)
+        c_ext.Hasher = lambda: SimpleNamespace(
+            reset=lambda: None, update=lambda *a: None, digest=lambda: 0
+        )
         c_ext.gen_hashes = lambda *a, **kw: np.zeros(0, dtype=np.int64)
         sys.modules["flexkv.c_ext"] = c_ext
-
-    if sys.platform == "darwin":
-        import ctypes
-        _orig_cdll = ctypes.CDLL
-        def _darwin_cdll(name, *args, **kwargs):
-            if name and ".so" in str(name):
-                return MagicMock()
-            return _orig_cdll(name, *args, **kwargs)
-        ctypes.CDLL = _darwin_cdll
-
+        if sys.platform == "darwin":
+            import ctypes
+            if not getattr(ctypes.CDLL, "_is_flexkv_darwin_stub", False):
+                _orig_cdll = ctypes.CDLL
+                def _darwin_cdll(name, *args, **kwargs):
+                    if name and ".so" in str(name):
+                        return MagicMock()
+                    return _orig_cdll(name, *args, **kwargs)
+                _darwin_cdll._is_flexkv_darwin_stub = True
+                ctypes.CDLL = _darwin_cdll
 
 _ensure_stub_modules()
 
@@ -225,13 +267,18 @@ def _make_kvtask_manager_for_async_probe(remote_match_fn, local_blocks=0, swa_aw
 
     get_locked_calls = []
 
+    class _FakeSeqMeta:
+        def __init__(self, token_ids, num_blocks):
+            self.token_ids = token_ids
+            self.num_blocks = num_blocks
+
     def _prepare_request(token_ids, token_mask, slot_mapping, namespace):
         n_blocks = len(token_ids) // 4
         return SimpleNamespace(
             block_start_idx=0,
             block_end_idx=n_blocks,
             gpu_block_ids=np.zeros(n_blocks, dtype=np.int64),
-            sequence_meta=SimpleNamespace(token_ids=token_ids, num_blocks=n_blocks),
+            sequence_meta=_FakeSeqMeta(token_ids=token_ids, num_blocks=n_blocks),
         )
 
     def _match_cpu_ssd_remote(seq_meta, strategy=None):
@@ -377,4 +424,212 @@ def test_async_prefetch_probe_exception_marks_task_failed():
         assert resp[task_id].status == KVResponseStatus.FAILED
         assert mgr._async_probe_inflight == 0
     finally:
+        mgr.shutdown()
+
+def test_async_prefetch_probe_cancel_while_queued_skips_remote_rpc():
+    from flexkv.common.request import KVResponseStatus
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    probed_first_tokens = []
+
+    def tracking_remote_match(seq_meta, start_block=0):
+        first_tok = int(seq_meta.token_ids[0])
+        probed_first_tokens.append(first_tok)
+        if first_tok == 0:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+        return SimpleNamespace(num_matched_blocks=4)
+
+    mgr = _make_kvtask_manager_for_async_probe(tracking_remote_match, local_blocks=0)
+    try:
+        # Task 1 enters the single-worker executor and blocks on release_first.
+        t1 = mgr.prefetch_async(np.arange(0, 16, dtype=np.int64))
+        assert first_started.wait(timeout=2.0)
+
+        # Tasks 2, 3, and 4 queue behind Task 1.
+        t2 = mgr.prefetch_async(np.arange(100, 116, dtype=np.int64))
+        t3 = mgr.prefetch_async(np.arange(200, 216, dtype=np.int64))
+        t4 = mgr.prefetch_async(np.arange(300, 316, dtype=np.int64))
+
+        # Cancel Tasks 2 and 3 while still queued (Task 1 is STILL blocked!).
+        assert mgr._async_probe_inflight == 4
+        mgr._cancel_task(t2)
+        mgr._cancel_task(t3)
+
+        # Queued tasks confirmed never started MUST retire immediately while
+        # Task 1 is still blocked, so prefetch_window reclaims slots right away!
+        assert t2 not in mgr.tasks
+        assert t3 not in mgr.tasks
+        assert mgr._async_probe_inflight == 2
+        reap_resp = mgr.try_wait([t2, t3])
+        assert reap_resp[t2].status == KVResponseStatus.NOTFOUND
+        assert reap_resp[t3].status == KVResponseStatus.NOTFOUND
+
+        # Unblock Task 1 and wait for Tasks 1 and 4 to complete.
+        release_first.set()
+        deadline = time.monotonic() + 2.0
+        while mgr._async_probe_inflight > 0 and time.monotonic() < deadline:
+            mgr._update_tasks(timeout=0)
+            time.sleep(0.005)
+
+        resp = mgr.try_wait([t1, t4])
+        assert resp[t1].status == KVResponseStatus.SUCCESS
+        assert resp[t4].status == KVResponseStatus.SUCCESS
+        assert t2 not in mgr.tasks
+        assert t3 not in mgr.tasks
+        assert mgr._async_probe_inflight == 0
+        # Queued cancelled probes (100 and 200) must NEVER invoke remote_engine.match().
+        assert probed_first_tokens == [0, 300]
+    finally:
+        release_first.set()
+        mgr.shutdown()
+
+
+def test_async_prefetch_probe_executor_submit_failure_does_not_wedge_reset():
+    mgr = _make_kvtask_manager_for_async_probe(
+        lambda seq_meta, start_block=0: SimpleNamespace(num_matched_blocks=4),
+        local_blocks=0,
+    )
+    try:
+        # Shut down the probe executor so submit() raises RuntimeError.
+        executor = mgr._get_async_probe_executor()
+        executor.shutdown(wait=True)
+
+        tids = np.arange(16, dtype=np.int64)
+        with pytest.raises(RuntimeError):
+            mgr.prefetch_async(tids)
+
+        assert mgr._async_probe_inflight == 0
+        assert mgr.tasks == {}
+        assert mgr.prefetch_tasks == {}
+        # Must NOT wedge reset_cache() drain check.
+        mgr._require_drained_for_reset()
+    finally:
+        mgr.shutdown()
+
+
+def test_async_prefetch_probe_thread_spawn_failure_skips_stale_rpc_and_preserves_inflight_count():
+    from flexkv.common.request import KVResponseStatus
+
+    second_started = threading.Event()
+    release_second = threading.Event()
+    probed_first_tokens = []
+
+    def tracking_remote_match(seq_meta, start_block=0):
+        first_tok = int(seq_meta.token_ids[0])
+        probed_first_tokens.append(first_tok)
+        if first_tok == 100:
+            second_started.set()
+            release_second.wait(timeout=2.0)
+        return SimpleNamespace(num_matched_blocks=4)
+
+    mgr = _make_kvtask_manager_for_async_probe(tracking_remote_match, local_blocks=0)
+    try:
+        executor = mgr._get_async_probe_executor()
+        orig_adjust = executor._adjust_thread_count
+        fail_once = [True]
+
+        def flaky_adjust():
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("pthread_create failed")
+            return orig_adjust()
+
+        executor._adjust_thread_count = flaky_adjust
+
+        # First submit enqueues work item into executor._work_queue, then fails thread spawn.
+        with pytest.raises(RuntimeError, match="pthread_create failed"):
+            mgr.prefetch_async(np.arange(0, 16, dtype=np.int64))
+        assert mgr._async_probe_inflight == 0
+
+        # Second submit succeeds and spawns worker, which pops stale item 0 first, then item 100.
+        t2 = mgr.prefetch_async(np.arange(100, 116, dtype=np.int64))
+        assert second_started.wait(timeout=2.0)
+
+        # Drain stale item 0's queue message while t2 is STILL running!
+        mgr._drain_async_prefetch_probes()
+        assert probed_first_tokens == [100], "Stale rolled-back item must NEVER call remote_engine.match"
+        assert mgr._async_probe_inflight == 1, "Stale item must NOT decrement inflight count for active t2"
+
+        # Finish t2 cleanly.
+        release_second.set()
+        deadline = time.monotonic() + 2.0
+        resp = {}
+        while not resp and time.monotonic() < deadline:
+            resp = mgr.try_wait([t2])
+            if not resp:
+                time.sleep(0.005)
+        assert resp[t2].status == KVResponseStatus.SUCCESS
+        assert mgr._async_probe_inflight == 0
+    finally:
+        release_second.set()
+        mgr.shutdown()
+
+
+def test_async_prefetch_probe_cancel_releases_seq_meta_and_uncertain_submit_fails_closed():
+    import gc
+    import weakref
+    from flexkv.kvtask import TaskStatus
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def slow_remote_match(seq_meta, start_block=0):
+        if int(seq_meta.token_ids[0]) == 0:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+        return SimpleNamespace(num_matched_blocks=4)
+
+    mgr = _make_kvtask_manager_for_async_probe(slow_remote_match, local_blocks=0)
+    try:
+        # 1) Queued cancel immediately drops seq_meta reference so token arrays GC
+        t1 = mgr.prefetch_async(np.arange(0, 16, dtype=np.int64))
+        assert first_started.wait(timeout=2.0)
+
+        t2 = mgr.prefetch_async(np.arange(100, 116, dtype=np.int64))
+        seq_ref = weakref.ref(mgr.tasks[t2].async_probe_seq_holder[0])
+        mgr._cancel_task(t2)
+        gc.collect()
+        assert seq_ref() is None, "Cancelled queued probe must release sequence_meta immediately"
+
+        # 2) Uncertain submit() exception MUST stay RUNNING fail-closed (never abort
+        #    plans or recycle Host blocks while backend worker may still write them)
+        class _UncertainHandle:
+            _handle = object()
+
+            def submit(self, graph, task_end_op_id=-1):
+                raise RuntimeError("post-enqueue IPC failure")
+
+            def shutdown(self):
+                pass
+
+        class _NonEmptyGraph:
+            graph_id = 777
+            num_ops = 1
+            _op_map = {}
+
+        mgr.transfer_handles = [_UncertainHandle()]
+        orig_get_locked = mgr.cache_engine._get_locked
+        aborted = []
+
+        def _non_empty_get_locked(**kw):
+            _, mask, cb, op_cb, end_id = orig_get_locked(**kw)
+            return _NonEmptyGraph(), mask, cb, op_cb, end_id
+
+        mgr.cache_engine._get_locked = _non_empty_get_locked
+        mgr._abort_task_plans = lambda task: aborted.append(task.task_id)
+
+        release_first.set()
+        deadline = time.monotonic() + 2.0
+        while mgr._async_probe_inflight > 0 and time.monotonic() < deadline:
+            mgr._drain_async_prefetch_probes()
+            time.sleep(0.005)
+        assert mgr._async_probe_inflight == 0
+        assert aborted == [], "Uncertain submit failure must NOT abort plans / recycle Host blocks"
+        assert mgr.tasks[t1].status == TaskStatus.RUNNING
+        assert mgr.tasks[t1].transfer_failed is True
+        assert mgr.graph_to_task[777] == t1
+    finally:
+        release_first.set()
         mgr.shutdown()
