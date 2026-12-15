@@ -48,7 +48,7 @@ def test_multirunner_store_identity_and_layerwise_fence():
         "target.kv_buffer", "draft.0.k_buffer.0", "draft.0.k_buffer.1",
         "draft.0.v_buffer.0", "draft.0.v_buffer.1", "draft.1.kv_buffer.0",
     ]
-    assert all(r.spec.layer_indices == [0] for r in regions[1:])
+    assert all(r.spec.layer_indices == [1] for r in regions[1:])
     assert regions[1].spec.dtype == torch.float16 and regions[3].spec.head_size == 16
     assert regions[1].buffers[0] is b.k_buffer[0]
     c.tp_client = Mock()
@@ -60,7 +60,7 @@ def test_multirunner_store_identity_and_layerwise_fence():
     c.layer_done_counter = Mock()
     c.register_layer_transfer_counter(a)
     b.register_layer_transfer_counter.call_args.args[0].wait_until(37)
-    c.layer_done_counter.wait_until.assert_called_once_with(0)
+    c.layer_done_counter.wait_until.assert_called_once_with(1)
     a.register_layer_transfer_counter.assert_called_once_with(c.layer_done_counter)
 
     key = c._cache_namespace(["tenant"])
@@ -226,7 +226,7 @@ def test_cp_rank_private_draft_kv_and_sparse_index(rank):
     model = ModelConfig(num_layers=5, cp_size=2)
     rs = build_draft_registration(target, [draft], model, 4, split)
     assert [r.spec.transfer_owner_rank for r in rs[2:]] == [0, 1] * 3
-    assert all(r.spec.layer_indices == [0] for r in rs[2:])
+    assert all(r.spec.layer_indices == [4] for r in rs[2:])
     assert rs[-1].buffers[0] is draft.index_k_with_scale_buffer[1]
     assert rs[-1].layout.tokens_per_block == 1
     assert sum(r.spec.num_layers * r.layout.get_chunk_size() * r.spec.dtype.itemsize
@@ -315,13 +315,13 @@ def test_worker_routes_cp_fixed_owner_draft_group_and_preserves_swa_policy():
     w.layer_groups = [
         LayerGroupSpec(5, 1, 8, list(range(5))),
         LayerGroupSpec(3, 1, 32, list(ACTIVE)),
-        LayerGroupSpec(1, 1, 8, [0], transfer_owner_rank=1),
+        LayerGroupSpec(1, 1, 8, [4], transfer_owner_rank=1),
     ]
     full = _Pool(PoolId.FULL_KV, "full", region_indices=[0, 1, 2])
     full.layer_members = [[(0, i)] for i in range(5)]
     for local, layer in enumerate(ACTIVE):
         full.layer_members[layer].append((1, local))
-    full.layer_members[0].append((2, 0))
+    full.layer_members[4].append((2, 0))
     swa = _Pool(PoolId.SWA, "swa", region_indices=[3], layer_members=[[(0, i)] for i in range(5)])
     w._pools = {PoolId.FULL_KV: full, PoolId.SWA: swa}
     w._init_cp_routes(full)
@@ -354,7 +354,7 @@ def test_multinode_cp_localize_and_packed_page_bytes_with_draft():
     owners = (0, 0, 1, 2, 3)
     groups = [LayerGroupSpec(5, 1, 8, list(range(5)), dtype=torch.uint8),
               LayerGroupSpec(2, 1, 16, [0, 2], dtype=torch.uint8, compress_ratio=4)]
-    groups.extend(LayerGroupSpec(1, 1, 8, [0], dtype=torch.uint8, transfer_owner_rank=r)
+    groups.extend(LayerGroupSpec(1, 1, 8, [4], dtype=torch.uint8, transfer_owner_rank=r)
                   for r in range(4))
     model = ModelConfig(num_layers=5, cp_size=4, nnodes=2, kv_dim=1,
                         h2d_layer_holders=owners, layer_groups=groups, layer_split_nodes=2)
@@ -383,7 +383,7 @@ def test_multinode_cp_localize_and_packed_page_bytes_with_draft():
             LayerGroupSpec(21, 1, 8448, active, dtype=torch.uint8, compress_ratio=64),
         ]
         for width, ratio in [(656, 1), (8448, 64)]:
-            cp_groups.extend(LayerGroupSpec(1, 1, width, [0], dtype=torch.uint8,
+            cp_groups.extend(LayerGroupSpec(1, 1, width, [77], dtype=torch.uint8,
                                             compress_ratio=ratio, transfer_owner_rank=r)
                              for r in range(cp))
         cp_model = ModelConfig(num_layers=78, cp_size=cp, nnodes=nodes, kv_dim=1,
@@ -447,7 +447,7 @@ def test_cp_draft_owner_roundtrip_gpu(notify_mode, use_ce):
             req, = make_requests(3, ids, ids, h2d, region_indices=[owner + 1],
                                  use_ce_transfer=use_ce, share_mode=RankShareMode.CP_OWNER_ONLY,
                                  designated_rank=owner)
-            req.milestone_layer = 0
+            req.milestone_layer = layers - 1
             result.append(req)
         return result
 
@@ -529,6 +529,7 @@ def test_cp_draft_connector_registration_and_counter_wiring(monkeypatch):
     assert c._cache_layer_split is True
     assert c._coordinated_restore is True
     assert len(c._draft_regions) == 4  # target.kv_buffer, target.index, draft.0.0 rank 0, draft.0.0 rank 1
+    assert isinstance(c._draft_regions[1].buffers, list)
 
     target.register_layer_transfer_counter = Mock()
     draft.register_layer_transfer_counter = Mock()
@@ -538,5 +539,5 @@ def test_cp_draft_connector_registration_and_counter_wiring(monkeypatch):
     wrapper.register_layer_transfer_counter.assert_called_once_with(c.layer_done_counter)
     target.register_layer_transfer_counter.assert_called_once_with(c.layer_done_counter)
     draft.register_layer_transfer_counter.call_args.args[0].wait_until(2)
-    c.layer_done_counter.wait_until.assert_called_once_with(0)
+    c.layer_done_counter.wait_until.assert_called_once_with(4)
 

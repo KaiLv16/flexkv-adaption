@@ -2164,7 +2164,8 @@ class FlexKVConnector:
         if self._draft_pools:
             from flexkv.integration.sglang.draft_cache import DraftLayerCounter
 
-            counter = DraftLayerCounter(self.layer_done_counter)
+            milestone = max(0, self.model_config.num_layers - 1)
+            counter = DraftLayerCounter(self.layer_done_counter, milestone=milestone)
             for pool in self._draft_pools:
                 if hasattr(pool, "register_layer_transfer_counter"):
                     pool.register_layer_transfer_counter(counter)

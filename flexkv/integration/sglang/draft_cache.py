@@ -16,13 +16,14 @@ class CacheRegion:
 
 
 class DraftLayerCounter:
-    """Every draft layer belongs to target milestone zero."""
+    """Every draft layer completes at the final target layer milestone."""
 
-    def __init__(self, counter):
+    def __init__(self, counter, milestone: int = 0):
         self.counter = counter
+        self.milestone = milestone
 
     def wait_until(self, layer):
-        self.counter.wait_until(0)
+        self.counter.wait_until(self.milestone)
 
 
 def _check_pool(pool):
@@ -71,7 +72,7 @@ def _fields(pool, page):
 
 
 def build_draft_registration(target, drafts, model, page, split=None):
-    """Build one atomic Host block schema. All draft regions complete at target layer zero."""
+    """Build one atomic Host block schema. All draft regions complete at the last target layer."""
     _check_pool(target)
     if model.pp_size != 1 or (split is None and model.effective_tp_size_per_node != model.effective_tp_size):
         raise ValueError("Speculative cache requires the complete transfer group on one node and PP=1")
@@ -85,7 +86,7 @@ def build_draft_registration(target, drafts, model, page, split=None):
         _, kv, ids, index = split
         fields = [("kv_buffer", tuple(range(model.num_layers)), kv, page)]
         if index is not None:
-            fields.append(("index", ids, index, 1))
+            fields.append(("index", ids, list(index), 1))
     first = fields[0][2][0]
     pages = first.shape[0] // page
     if pages == 0 or first.shape[0] % page:
@@ -123,6 +124,7 @@ def build_draft_registration(target, drafts, model, page, split=None):
         # resolve_layer_split already validated intentional shared broadcast scratch.
         spans = list(set(spans))
     draft_spans = []
+    draft_milestone = max(0, model.num_layers - 1)
     for runner, pool in enumerate(drafts):
         if getattr(pool, "layer_shard_enabled", False) or getattr(pool, "page_size", page) != page:
             raise ValueError("Draft KV must use full layers and the same page size as the target")
@@ -131,10 +133,12 @@ def build_draft_registration(target, drafts, model, page, split=None):
         for name, ids, tensors, tokens in _fields(pool, page):
             for layer, tensor in zip(ids, tensors):
                 # A CP rank's draft bytes can differ from every other rank's.
-                # Fence *all* replicas on the first target milestone.
+                # Attach draft H2D to the final target milestone so Layer 0 is
+                # never stalled by draft payloads; target layers run 0..N-1
+                # before draft forward starts.
                 owners = range(model.cp_size) if split is not None else (None,)
                 for owner in owners:
-                    region(f"draft.{runner}.{name}.{layer}", [0], [tensor], tokens, owner)
+                    region(f"draft.{runner}.{name}.{layer}", [draft_milestone], [tensor], tokens, owner)
                 draft_spans.append((tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes))
     ordered = sorted((*spans, *draft_spans))
     if any(end > start for (_, end), (start, _) in zip(ordered, ordered[1:])):
