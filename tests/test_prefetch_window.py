@@ -806,17 +806,23 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(k2_materialized, [])
         self.assertEqual(c2.kv_manager.prefetch_async.call_count, 1)
 
-    def test_adaptive_l3_backoff_preserves_l2_hit_and_wakes_on_hit(self):
+    def test_l3_adaptive_backoff_removed_while_l2_hit_skip_preserved(self):
+        import os
+
         c = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c._prefetch_l2_hit_tokens = {}
-        pw.install_prefetch_window(c, max_blocks=64, max_inflight=16)
+        prev_backoff = os.environ.get("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF")
+        os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = "1"
+        try:
+            pw.install_prefetch_window(c, max_blocks=64, max_inflight=16)
+        finally:
+            if prev_backoff is None:
+                os.environ.pop("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF", None)
+            else:
+                os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = prev_backoff
         ctrl = c._prefetch_window
-        ctrl._l3_backoff_enabled = True
-        ctrl._l3_backoff_tail_miss_threshold = 2
-        ctrl._l3_backoff_tail_max_interval = 4
-        ctrl._l3_backoff_cold_miss_threshold = 2
-        ctrl._l3_backoff_cold_max_interval = 4
-        ctrl._reset_l3_backoff()
+        self.assertFalse(hasattr(ctrl, "_l3_backoff_enabled"))
+        self.assertFalse(hasattr(ctrl, "_has_active_l3_backoff"))
 
         next_tid = [8000]
 
@@ -827,8 +833,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c.kv_manager.prefetch_async.side_effect = _fake_prefetch_async
         tokens = np.arange(192, dtype=np.int64)
 
-        # 1) First 2 tail prefetches (l2_hit=64, loaded=0) run normally -> triggers tail backoff (skip_budget=1).
-        for idx in range(2):
+        # Even after repeated zero-loaded prefetches, subsequent prefetches still probe normally.
+        for idx in range(5):
             rid = f"t{idx}"
             tid = c.prefetch_async(rid, tokens, sglang_req_id=f"r{idx}")
             self.assertGreaterEqual(tid, 0)
@@ -840,73 +846,13 @@ class TestPrefetchWindowGating(unittest.TestCase):
                 )
             }
             self.assertEqual(c.poll_prefetch_batch([rid]), [True])
-        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
-        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 1)
-
-        # 2) Next tail request short-circuits via cpu_only get_match, skipping prefetch_async
-        #    while still recording l2_hit_tokens=128 in _prefetch_l2_hit_tokens!
-        l2_mask = np.zeros(192, dtype=np.bool_)
-        l2_mask[:128] = True
-        c.kv_manager.get_match = MagicMock(return_value=(9901, l2_mask))
-        tid_skip = c.prefetch_async("t_skip", tokens, sglang_req_id="r_skip")
-        self.assertEqual(tid_skip, -1)
-        self.assertEqual(c.kv_manager.prefetch_async.call_count, 2)
-        self.assertEqual(c._prefetch_l2_hit_tokens.get("t_skip"), 128)
-        c.kv_manager.cancel.assert_called_with([9901])
-
-        # 3) Batch with 1 canary miss (sets skip_budget=3) + 1 backed-off skip in same batch.
-        tid_canary, tid_batch_skip = c.prefetch_batch_async([
-            ("t_canary", tokens, 192, "r_c", None),
-            ("t_bskip", tokens, 192, "r_bs", None),
-        ])
-        self.assertGreaterEqual(tid_canary, 0)
-        # Complete canary with miss -> tail skip_budget becomes 3.
-        c.kv_manager.try_wait.return_value = {
-            tid_canary: SimpleNamespace(
-                status="success",
-                return_mask=np.zeros(192, dtype=np.bool_),
-                l2_hit_tokens=64,
-            )
-        }
-        self.assertEqual(c.poll_prefetch_batch(["t_canary"]), [True])
-        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 3)
-
-        # 4) While tail is backed off, a cold cross-node request (l2_hit=0) MUST NOT be throttled!
-        c.kv_manager.get_match = MagicMock(
-            return_value=(9902, np.zeros(192, dtype=np.bool_))
-        )
-        tid_cold = c.prefetch_async("t_cold", tokens, sglang_req_id="r_cold")
-        self.assertGreaterEqual(tid_cold, 0)
-
-        # 5) Cold request hits L3 (loaded=128) -> immediately resets BOTH tail & cold backoff!
-        hit_mask = np.zeros(192, dtype=np.bool_)
-        hit_mask[:128] = True
-        c.kv_manager.try_wait.return_value = {
-            tid_cold: SimpleNamespace(
-                status="success", return_mask=hit_mask, l2_hit_tokens=0
-            )
-        }
-        self.assertEqual(c.poll_prefetch_batch(["t_cold"]), [True])
-        self.assertEqual(ctrl._l3_backoff_tail_misses, 0)
-        self.assertEqual(ctrl._l3_backoff_tail_skip_budget, 0)
-        self.assertEqual(ctrl._l3_backoff_cold_misses, 0)
-        self.assertEqual(ctrl._l3_backoff_cold_skip_budget, 0)
+        self.assertEqual(c.kv_manager.prefetch_async.call_count, 5)
 
     def test_fast_harvest_local_completed_empty_graph_prefetch_single_and_batch(self):
-        import os
-
         leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
         follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=256, page_size=64)
-        prev_backoff = os.environ.get("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF")
-        os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = "0"
-        try:
-            pw.install_prefetch_window(leader, max_blocks=64, max_inflight=32)
-            pw.install_prefetch_window(follower, max_blocks=64, max_inflight=32)
-        finally:
-            if prev_backoff is None:
-                os.environ.pop("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF", None)
-            else:
-                os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = prev_backoff
+        pw.install_prefetch_window(leader, max_blocks=64, max_inflight=32)
+        pw.install_prefetch_window(follower, max_blocks=64, max_inflight=32)
 
         leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
         tasks_dict = {
