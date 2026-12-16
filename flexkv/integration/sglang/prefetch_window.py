@@ -702,6 +702,30 @@ class _PrefetchWindowController:
             )
             tid = int(res[0]) if isinstance(res, tuple) else int(res)
             planned = int(res[1]) if isinstance(res, tuple) and len(res) > 1 else 0
+            if tid >= 0 and planned == 0:
+                engine = getattr(c.kv_manager, "kv_task_engine", None)
+                tasks = getattr(engine, "tasks", None) if engine is not None else None
+                task = tasks.get(tid) if isinstance(tasks, dict) else None
+                if (
+                    task is not None
+                    and not getattr(task, "async_probe_pending", False)
+                    and getattr(task, "prefetch_job", None) is None
+                    and getattr(getattr(task, "status", None), "value", None)
+                    == "completed"
+                    and getattr(getattr(task, "graph", None), "num_ops", -1) == 0
+                    and not getattr(task, "transfer_failed", False)
+                ):
+                    try_wait = getattr(c.kv_manager, "try_wait", None)
+                    if callable(try_wait):
+                        done_map = try_wait(task_ids=[tid]) or {}
+                        resp = done_map.get(tid)
+                        if resp is not None and _status_value(resp) == "success":
+                            loaded_tok = _extract_response_loaded_tokens(resp, 0)
+                            if loaded_tok == 0:
+                                l2_hit_tok = max(
+                                    0, int(getattr(resp, "l2_hit_tokens", 0) or 0)
+                                )
+                                return -1, l2_hit_tok, "l2_hit_skip"
             return tid, planned, ""
         except Exception as exc:  # noqa: BLE001
             return -1, 0, str(exc)
@@ -836,20 +860,22 @@ class _PrefetchWindowController:
             c._prefetch_loaded_tokens[s_rid] = 0
             if hasattr(c, "_prefetch_l2_hit_tokens"):
                 c._prefetch_l2_hit_tokens[s_rid] = (
-                    int(planned_tokens) if err == "l3_backoff_skip" else 0
+                    int(planned_tokens)
+                    if err in ("l3_backoff_skip", "l2_hit_skip")
+                    else 0
                 )
             if c._sync_ctx.is_sync_leader:
                 if err == "l1_hit_skip":
                     c._log_cache_op(
                         staged.context, "complete", "skipped", reason="l1_hit"
                     )
-                elif err == "l3_backoff_skip":
+                elif err in ("l3_backoff_skip", "l2_hit_skip"):
                     c._log_cache_op(
                         staged.context,
                         "complete",
                         "skipped",
                         tokens=staged.count,
-                        reason="l3_backoff",
+                        reason="l2_hit" if err == "l2_hit_skip" else "l3_backoff",
                     )
                 else:
                     c._log_cache_op(
@@ -1039,7 +1065,7 @@ class _PrefetchWindowController:
             if tid >= 0:
                 sim_extra_inflight += 1
                 sim_extra_blocks += staged.blocks
-            elif err == "l1_hit_skip":
+            elif err in ("l1_hit_skip", "l2_hit_skip"):
                 continue
             else:
                 break
@@ -1118,13 +1144,17 @@ class _PrefetchWindowController:
             self._commit_ongoing(
                 rid, task_id, planned_tokens, count, blocks, req_key, context
             )
-        elif err == "l3_backoff_skip":
+        elif err in ("l3_backoff_skip", "l2_hit_skip"):
             c._prefetch_loaded_tokens[rid] = 0
             if hasattr(c, "_prefetch_l2_hit_tokens"):
                 c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
             if c._sync_ctx.is_sync_leader:
                 c._log_cache_op(
-                    context, "complete", "skipped", tokens=int(count), reason="l3_backoff"
+                    context,
+                    "complete",
+                    "skipped",
+                    tokens=int(count),
+                    reason="l2_hit" if err == "l2_hit_skip" else "l3_backoff",
                 )
         elif c._sync_ctx.is_sync_leader:
             if err == "l1_hit_skip":
@@ -1252,7 +1282,7 @@ class _PrefetchWindowController:
                 self._commit_ongoing(
                     rid, tid, planned_tokens, count, blocks, req_key, context
                 )
-            elif err == "l3_backoff_skip":
+            elif err in ("l3_backoff_skip", "l2_hit_skip"):
                 c._prefetch_loaded_tokens[rid] = 0
                 if hasattr(c, "_prefetch_l2_hit_tokens"):
                     c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
@@ -1262,7 +1292,7 @@ class _PrefetchWindowController:
                         "complete",
                         "skipped",
                         tokens=int(count),
-                        reason="l3_backoff",
+                        reason="l2_hit" if err == "l2_hit_skip" else "l3_backoff",
                     )
             elif c._sync_ctx.is_sync_leader:
                 if err == "l1_hit_skip":

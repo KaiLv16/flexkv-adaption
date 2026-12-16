@@ -892,6 +892,104 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(ctrl._l3_backoff_cold_misses, 0)
         self.assertEqual(ctrl._l3_backoff_cold_skip_budget, 0)
 
+    def test_fast_harvest_local_completed_empty_graph_prefetch_single_and_batch(self):
+        import os
+
+        leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        prev_backoff = os.environ.get("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF")
+        os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = "0"
+        try:
+            pw.install_prefetch_window(leader, max_blocks=64, max_inflight=32)
+            pw.install_prefetch_window(follower, max_blocks=64, max_inflight=32)
+        finally:
+            if prev_backoff is None:
+                os.environ.pop("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF", None)
+            else:
+                os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = prev_backoff
+
+        leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
+        tasks_dict = {
+            501: SimpleNamespace(
+                async_probe_pending=False,
+                prefetch_job=None,
+                status=SimpleNamespace(value="completed"),
+                graph=SimpleNamespace(num_ops=0),
+                transfer_failed=False,
+            ),
+            502: SimpleNamespace(
+                async_probe_pending=False,
+                prefetch_job=None,
+                status=SimpleNamespace(value="completed"),
+                graph=SimpleNamespace(num_ops=0),
+                transfer_failed=False,
+            ),
+            503: SimpleNamespace(
+                async_probe_pending=True,
+                prefetch_job=None,
+                status=SimpleNamespace(value="ready"),
+                graph=None,
+                transfer_failed=False,
+            ),
+        }
+        leader.kv_manager.kv_task_engine = SimpleNamespace(tasks=tasks_dict)
+        leader.kv_manager.prefetch_async.side_effect = [(501, 0), (502, 0), (503, 0)]
+        leader.kv_manager.try_wait.return_value = {
+            501: SimpleNamespace(
+                status="success",
+                return_mask=np.zeros(256, dtype=np.bool_),
+                l2_hit_tokens=192,
+            ),
+            502: SimpleNamespace(
+                status="success",
+                return_mask=np.zeros(256, dtype=np.bool_),
+                l2_hit_tokens=128,
+            ),
+        }
+
+        tokens = np.arange(256, dtype=np.int64)
+
+        # 1) Single prefetch_async with locally-completed empty graph -> instant return -1 + l2_hit_tokens=192
+        leader.logged_ops.clear()
+        tid_s = leader.prefetch_async("k_s", tokens, sglang_req_id="r_s")
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftid_s = follower.prefetch_async("k_s", tokens, sglang_req_id="r_s")
+        self.assertEqual((tid_s, ftid_s), (-1, -1))
+        self.assertNotIn("k_s", leader._ongoing_prefetches)
+        self.assertNotIn("k_s", follower._ongoing_prefetches)
+        self.assertEqual(leader._prefetch_l2_hit_tokens.get("k_s"), 192)
+        self.assertEqual(follower._prefetch_l2_hit_tokens.get("k_s"), 192)
+        self.assertEqual(leader._prefetch_loaded_tokens.get("k_s"), 0)
+        self.assertEqual(follower._prefetch_loaded_tokens.get("k_s"), 0)
+        self.assertEqual(leader.logged_ops[-1][2], "skipped")
+        self.assertEqual(leader.logged_ops[-1][4].get("reason"), "l2_hit")
+
+        # 2) Batch prefetch_batch_async mixes local completed (502) and async probe pending (503)
+        leader._sync_ctx.scatter.reset_mock()
+        tids_b = leader.prefetch_batch_async([
+            ("k_b_l2", tokens, 256, "r_b1", None),
+            ("k_b_probe", tokens, 256, "r_b2", None),
+        ])
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftids_b = follower.prefetch_batch_async([
+            ("k_b_l2", tokens, 256, "r_b1", None),
+            ("k_b_probe", tokens, 256, "r_b2", None),
+        ])
+        self.assertEqual(tids_b, [-1, 503])
+        self.assertEqual(ftids_b, [-1, 503])
+        self.assertEqual(leader._prefetch_l2_hit_tokens.get("k_b_l2"), 128)
+        self.assertEqual(follower._prefetch_l2_hit_tokens.get("k_b_l2"), 128)
+        self.assertNotIn("k_b_l2", leader._ongoing_prefetches)
+        self.assertEqual(leader._ongoing_prefetches.get("k_b_probe"), 503)
+        self.assertEqual(follower._ongoing_prefetches.get("k_b_probe"), 503)
+        # try_wait was ONLY called for 501 and 502, never for 503 (async_probe_pending=True)
+        tried_tids = [call.kwargs["task_ids"] for call in leader.kv_manager.try_wait.call_args_list]
+        self.assertEqual(tried_tids, [[501], [502]])
+
 
 if __name__ == "__main__":
     unittest.main()
