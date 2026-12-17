@@ -966,6 +966,22 @@ class TestPrefetchWindowGating(unittest.TestCase):
                 self.assertNotIn(rid, conn._prefetch_l2_hit_tokens)
                 self.assertNotIn(rid, conn._prefetch_loaded_tokens)
 
+        # All three immediate outcomes have tid=-1, but only one permits L1 recovery.
+        leader.kv_manager.prefetch_async.side_effect = [RuntimeError("down"), (901, 0)]
+        leader.kv_manager.harvest_zero_op_prefetches.return_value = {901: 0}
+        items = [("l1", _SkipTokens(True), 256, "a", None),
+                 ("err", _SkipTokens(False), 256, "b", None),
+                 ("l2", _SkipTokens(False), 256, "c", None)]
+        leader._sync_ctx.scatter.reset_mock()
+        results = leader.prefetch_batch_with_result(items)
+        leader._sync_ctx.scatter.assert_called_once()
+        follower._sync_ctx.scatter.side_effect = [leader._sync_ctx.scatter.call_args.args[0]]
+        self.assertEqual(results, follower.prefetch_batch_with_result(items))
+        self.assertEqual(results, [(-1, True, None), (-1, False, None), (-1, False, 0)])
+        for conn in (leader, follower):
+            self.assertNotIn("l2", conn._prefetch_l2_hit_tokens)
+            self.assertNotIn("l2", conn._prefetch_loaded_tokens)
+
     def test_kvtask_harvest_zero_op_prefetches_works_without_async_probe_attr(self):
         """harvest_zero_op_prefetches works after shed_heavy_resources and without #8."""
         from types import SimpleNamespace

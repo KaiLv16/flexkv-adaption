@@ -34,7 +34,7 @@ import logging
 import os
 import time
 import types
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
@@ -49,6 +49,14 @@ class _DefaultScatterChannel(Enum):
 _UNSET_SENTINEL = object()
 _DEFER_BUDGET = object()
 _TERMINAL_STATUSES = frozenset({"success", "failed", "cancelled", "not_found", "timeout"})
+
+
+class PrefetchStartResult(NamedTuple):
+    """A negative task ID without either skip result means launch failed."""
+
+    task_id: int
+    l1_skipped: bool = False
+    l2_hit_tokens: Optional[int] = None
 
 
 class _BackendTask:
@@ -624,10 +632,10 @@ class _PrefetchWindowController:
             )
 
     def _record_prefetch_skip_or_failure(
-        self, rid: str, count: int, context, planned_tokens: int, err: str
+        self, rid: str, count: int, context, planned_tokens: int, err: str, *, publish=True
     ) -> None:
         c = self._connector
-        if err == "l2_hit_skip":
+        if publish and err == "l2_hit_skip":
             c._prefetch_loaded_tokens[rid] = 0
             if hasattr(c, "_prefetch_l2_hit_tokens"):
                 c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
@@ -665,7 +673,9 @@ class _PrefetchWindowController:
         planned_tokens: int,
         staged: bool,
         err: str,
-    ) -> int:
+        *,
+        with_result=False,
+    ):
         tid = int(task_id)
         if staged and tid >= 0:
             self._commit_staged(
@@ -676,7 +686,13 @@ class _PrefetchWindowController:
                 rid, tid, planned_tokens, count, blocks, req_key, context
             )
         else:
-            self._record_prefetch_skip_or_failure(rid, count, context, planned_tokens, err)
+            self._record_prefetch_skip_or_failure(
+                rid, count, context, planned_tokens, err, publish=not with_result
+            )
+        if with_result:
+            return PrefetchStartResult(
+                tid, err == "l1_hit_skip", planned_tokens if err == "l2_hit_skip" else None
+            )
         return tid
 
     def _apply_window_transitions(self, payload: dict, now_apply: float) -> None:
@@ -986,11 +1002,11 @@ class _PrefetchWindowController:
             payload.get("error", ""),
         )
 
-    def prefetch_batch_async(self, items):
+    def prefetch_batch_async(self, items, *, with_result=False):
         c = self._connector
         if not c._prefetch_enabled or not items:
-            return [-1] * len(items)
-        if len(items) == 1:
+            return [PrefetchStartResult(-1) if with_result else -1] * len(items)
+        if len(items) == 1 and not with_result:
             rid, token_ids, count, sglang_req_id, namespace = _unpack_batch_item(
                 items[0]
             )
@@ -1004,7 +1020,7 @@ class _PrefetchWindowController:
                 )
             ]
 
-        results = [-1] * len(items)
+        results = [PrefetchStartResult(-1) if with_result else -1] * len(items)
         pending = []
         seen_rids = set()
         for idx, item in enumerate(items):
@@ -1012,10 +1028,12 @@ class _PrefetchWindowController:
             if not rid or count <= 0:
                 continue
             if rid in c._ongoing_prefetches:
-                results[idx] = c._ongoing_prefetches[rid]
+                tid = c._ongoing_prefetches[rid]
+                results[idx] = PrefetchStartResult(tid) if with_result else tid
                 continue
             if rid in self._staged:
-                results[idx] = self._staged[rid].virtual_id
+                tid = self._staged[rid].virtual_id
+                results[idx] = PrefetchStartResult(tid) if with_result else tid
                 continue
             if rid in seen_rids:
                 continue
@@ -1032,7 +1050,7 @@ class _PrefetchWindowController:
 
         payload: dict[str, Any] = {"entries": []}
         if c._sync_ctx.is_sync_leader and c.kv_manager is not None:
-            self._reap_background_tasks_on_leader()
+            self._reap_background_tasks_on_leader(force=len(items) > 1)
             sim_staged = len(self._staged)
             fifo_blocked = sim_staged > 0
             launched = 0
@@ -1102,6 +1120,7 @@ class _PrefetchWindowController:
             results[idx] = self._commit_prefetch_start_outcome(
                 rid, token_ids, req_key, namespace, count, blocks, context,
                 int(task_id), int(planned_tokens), bool(staged), err,
+                with_result=with_result,
             )
         return results
 
@@ -1388,6 +1407,9 @@ def install_prefetch_window(connector, *, max_blocks=None) -> int:
 
     connector.prefetch_async = types.MethodType(
         lambda self, *a, **kw: ctrl.prefetch_async(*a, **kw), connector
+    )
+    connector.prefetch_batch_with_result = lambda items: ctrl.prefetch_batch_async(
+        items, with_result=True
     )
     connector.prefetch_batch_async = types.MethodType(
         lambda self, items: ctrl.prefetch_batch_async(items), connector
