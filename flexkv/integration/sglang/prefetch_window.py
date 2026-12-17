@@ -562,6 +562,9 @@ class _PrefetchWindowController:
         c._prefetch_planned_tokens[rid] = int(planned_tokens)
         c._prefetch_loaded_tokens.pop(rid, None)
         getattr(c, "_prefetch_l2_hit_tokens", {}).pop(rid, None)
+        l1_skipped = getattr(c, "_prefetch_l1_skipped_rids", None)
+        if isinstance(l1_skipped, set):
+            l1_skipped.discard(rid)
         self._token_counts[rid] = int(count)
         self._running_tasks[tid] = _BackendTask(
             task_id=tid,
@@ -745,13 +748,23 @@ class _PrefetchWindowController:
         if staged is None:
             return
         tid = int(task_id)
+        l1_skipped = getattr(self._connector, "_prefetch_l1_skipped_rids", None)
         if tid >= 0:
+            if isinstance(l1_skipped, set):
+                l1_skipped.discard(s_rid)
             staged.context.start_ns = time.perf_counter_ns()
             self._commit_ongoing(
                 s_rid, tid, planned_tokens, staged.count, staged.blocks,
                 staged.req_key, staged.context,
             )
         else:
+            if err == "l1_hit_skip":
+                if not isinstance(l1_skipped, set):
+                    l1_skipped = set()
+                    self._connector._prefetch_l1_skipped_rids = l1_skipped
+                l1_skipped.add(s_rid)
+            elif isinstance(l1_skipped, set):
+                l1_skipped.discard(s_rid)
             self._record_prefetch_skip_or_failure(
                 s_rid, staged.count, staged.context, planned_tokens, err
             )
@@ -1079,12 +1092,37 @@ class _PrefetchWindowController:
             fifo_blocked = sim_staged > 0
             launched = 0
             sim_blocks = 0
+            unharvested_zero_op: list[tuple[int, int, int]] = []
+
+            def _flush_unharvested_zero_op() -> bool:
+                nonlocal launched, sim_blocks
+                if not unharvested_zero_op:
+                    return False
+                harvested = self._harvest_zero_op_prefetches_on_leader(
+                    [t for _, t, _ in unharvested_zero_op]
+                )
+                freed = False
+                for entry_idx, tid, blk in unharvested_zero_op:
+                    if tid in harvested:
+                        entry = payload["entries"][entry_idx]
+                        payload["entries"][entry_idx] = (
+                            entry[0], -1, int(harvested[tid]), False, "l2_hit_skip"
+                        )
+                        launched = max(0, launched - 1)
+                        sim_blocks = max(0, sim_blocks - blk)
+                        freed = True
+                unharvested_zero_op.clear()
+                return freed
+
             for _idx, rid, token_ids, req_key, namespace, count, blocks, _ctx in pending:
                 item_allow_new = not fifo_blocked
                 if item_allow_new and self.max_blocks > 0:
                     active_blocks = self._usage(new_unconsumed_blocks=sim_blocks)
                     if active_blocks > 0 and active_blocks + blocks > self.max_blocks:
-                        item_allow_new = False
+                        if _flush_unharvested_zero_op():
+                            active_blocks = self._usage(new_unconsumed_blocks=sim_blocks)
+                        if active_blocks > 0 and active_blocks + blocks > self.max_blocks:
+                            item_allow_new = False
                 res = self._admit_and_launch_on_leader(
                     rid,
                     token_ids,
@@ -1102,7 +1140,16 @@ class _PrefetchWindowController:
                     if tid >= 0:
                         launched += 1
                         sim_blocks += blocks
+                        if planned == 0:
+                            unharvested_zero_op.append(
+                                (len(payload["entries"]) - 1, tid, blocks)
+                            )
                 else:
+                    if (
+                        unharvested_zero_op
+                        and len(c._ongoing_prefetches) + launched + sim_staged >= self.max_staged
+                    ):
+                        _flush_unharvested_zero_op()
                     fifo_blocked = True
                     if len(c._ongoing_prefetches) + launched + sim_staged < self.max_staged:
                         self._next_virtual_id += 1
@@ -1112,20 +1159,7 @@ class _PrefetchWindowController:
                         sim_staged += 1
                     else:
                         payload["entries"].append((rid, -1, 0, False, ""))
-            zero_op_tids = [
-                entry[1]
-                for entry in payload["entries"]
-                if entry[1] >= 0 and entry[2] == 0 and not entry[3]
-            ]
-            if zero_op_tids:
-                harvested = self._harvest_zero_op_prefetches_on_leader(zero_op_tids)
-                if harvested:
-                    payload["entries"] = [
-                        (entry[0], -1, int(harvested[entry[1]]), False, "l2_hit_skip")
-                        if (not entry[3] and entry[1] in harvested)
-                        else entry
-                        for entry in payload["entries"]
-                    ]
+            _flush_unharvested_zero_op()
 
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_START)
         pending_by_rid = {entry[1]: entry for entry in pending}
@@ -1305,6 +1339,9 @@ class _PrefetchWindowController:
         c = self._connector
         staged = self._staged.pop(rid, None)
         self._unconsumed.pop(rid, None)
+        l1_skipped = getattr(c, "_prefetch_l1_skipped_rids", None)
+        if isinstance(l1_skipped, set):
+            l1_skipped.discard(rid)
         if staged is not None:
             self._sync_stats()
             if c._sync_ctx.is_sync_leader:
@@ -1329,6 +1366,9 @@ class _PrefetchWindowController:
         self._unconsumed.clear()
         self._token_counts.clear()
         self._consumed_since_poll = False
+        l1_skipped = getattr(c, "_prefetch_l1_skipped_rids", None)
+        if isinstance(l1_skipped, set):
+            l1_skipped.clear()
 
         to_cancel: list[int] = []
         for tid, task in self._running_tasks.items():
@@ -1417,6 +1457,8 @@ def install_prefetch_window(connector, *, max_blocks=None) -> int:
     connector._prefetch_window = ctrl
     connector._prefetch_max_staged = ctrl.max_staged
     connector._staged_prefetches = ctrl._staged
+    if not isinstance(getattr(connector, "_prefetch_l1_skipped_rids", None), set):
+        connector._prefetch_l1_skipped_rids = set()
     connector._orig_cancel_prefetch = connector.cancel_prefetch
     connector._orig_reset = connector.reset
 

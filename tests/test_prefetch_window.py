@@ -1043,6 +1043,80 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertNotIn(10, mgr._terminal_tasks)
         self.assertIn(12, mgr.tasks)
 
+    def test_batch_harvest_flushes_before_defer_and_promoted_l1_skip_marks_rid(self):
+        # P1: Tight window (max_blocks=4) with zero-op L2 hit A (4 blocks) + L3 miss B (4 blocks).
+        # Harvesting A on budget pressure frees its 4 blocks so B launches immediately instead of staging.
+        leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        pw.install_prefetch_window(leader, max_blocks=4)
+        pw.install_prefetch_window(follower, max_blocks=4)
+
+        leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
+        leader.kv_manager.prefetch_async.side_effect = [(801, 0), (802, 256)]
+        leader.kv_manager.harvest_zero_op_prefetches.side_effect = [{801: 256}]
+
+        tokens = np.arange(256, dtype=np.int64)
+        tids = leader.prefetch_batch_async([
+            ("k_a", tokens, 256, "ra", None),
+            ("k_b", tokens, 256, "rb", None),
+        ])
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftids = follower.prefetch_batch_async([
+            ("k_a", tokens, 256, "ra", None),
+            ("k_b", tokens, 256, "rb", None),
+        ])
+        self.assertEqual(tids, [-1, 802])
+        self.assertEqual(ftids, [-1, 802])
+        self.assertEqual(len(leader._staged_prefetches), 0)
+        self.assertEqual(len(follower._staged_prefetches), 0)
+        self.assertEqual(leader.kv_manager.prefetch_async.call_count, 2)
+        self.assertEqual(leader._prefetch_l2_hit_tokens.get("k_a"), 256)
+        self.assertEqual(follower._prefetch_l2_hit_tokens.get("k_a"), 256)
+
+        # P2: Promoted staged item skipped via l1_hit_skip marks _prefetch_l1_skipped_rids on all ranks.
+        class _PromotedSkipTokens:
+            def __init__(self):
+                self.skip = False
+
+            def is_l1_full_hit(self):
+                return self.skip
+
+            def __len__(self):
+                return 256
+
+            def __array__(self, dtype=None):
+                return np.arange(256, dtype=dtype or np.int64)
+
+        promo_tok = _PromotedSkipTokens()
+        tid_staged = leader.prefetch_async("k_staged", promo_tok, sglang_req_id="rs")
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftid_staged = follower.prefetch_async("k_staged", promo_tok, sglang_req_id="rs")
+        self.assertGreaterEqual(tid_staged, 0)
+        self.assertEqual(tid_staged, ftid_staged)
+        self.assertIn("k_staged", leader._staged_prefetches)
+
+        # Task 802 finishes with loaded=0, freeing budget for promotion; meanwhile k_staged becomes L1 hit.
+        promo_tok.skip = True
+        leader.kv_manager.try_wait.return_value = {
+            802: SimpleNamespace(status="success", return_mask=np.zeros(256, dtype=np.bool_), l2_hit_tokens=0)
+        }
+        leader._sync_ctx.scatter.reset_mock()
+        done_flags = leader.poll_prefetch_batch(["k_b", "k_staged"])
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        fdone_flags = follower.poll_prefetch_batch(["k_b", "k_staged"])
+        self.assertEqual(done_flags, [True, True])
+        self.assertEqual(fdone_flags, [True, True])
+        self.assertIn("k_staged", leader._prefetch_l1_skipped_rids)
+        self.assertIn("k_staged", follower._prefetch_l1_skipped_rids)
+        self.assertNotIn("k_staged", leader._prefetch_l2_hit_tokens)
+        self.assertNotIn("k_staged", follower._prefetch_l2_hit_tokens)
+
 
 if __name__ == "__main__":
     unittest.main()
