@@ -1,10 +1,9 @@
 # cython: annotation_typing=False
-"""Single-threaded L3 prefetch window controller for ``FlexKVConnector``.
+"""Single-threaded L3 prefetch sliding block window controller for ``FlexKVConnector``.
 
-Enforces optional inflight gating (``FLEXKV_L3_PREFETCH_MAX_INFLIGHT``) and a
-sliding Host L2 block budget (``FLEXKV_L3_PREFETCH_MAX_BLOCKS``, ``"auto"`` =
-``num_cpu_blocks // 2``) with FIFO staging so L3→L2 prefetches never overwhelm
-the local Host L2 cache pool.
+Enforces a sliding Host L2 block budget (``FLEXKV_L3_PREFETCH_MAX_BLOCKS``,
+``"auto"`` = ``num_cpu_blocks // 2``) with FIFO staging so L3→L2 prefetches
+never overwhelm the local Host L2 cache pool.
 
 Architecture
 ------------
@@ -152,39 +151,6 @@ def parse_prefetch_max_blocks(raw, num_cpu_blocks=0) -> int:
     return parsed
 
 
-def parse_prefetch_max_inflight(
-    raw, max_running_requests=None, default: int = 0
-) -> int:
-    """Parse ``FLEXKV_L3_PREFETCH_MAX_INFLIGHT`` (0=off, int > 0, or ``max_running_requests``)."""
-    if raw is None or not str(raw).strip():
-        return int(default)
-    val = str(raw).strip()
-    if val.lower() == "max_running_requests":
-        if max_running_requests is not None:
-            mrr = int(max_running_requests)
-            if mrr > 0:
-                return mrr
-        logger.warning(
-            "[FlexKV] FLEXKV_L3_PREFETCH_MAX_INFLIGHT=max_running_requests requested, "
-            "but server_args.max_running_requests=%r is unavailable; falling back to 64",
-            max_running_requests,
-        )
-        return 64
-    try:
-        parsed = int(val)
-    except ValueError as exc:
-        raise ValueError(
-            "FLEXKV_L3_PREFETCH_MAX_INFLIGHT must be a nonnegative integer or "
-            "'max_running_requests'"
-        ) from exc
-    if parsed < 0:
-        raise ValueError(
-            "FLEXKV_L3_PREFETCH_MAX_INFLIGHT must be a nonnegative integer or "
-            "'max_running_requests'"
-        )
-    return parsed
-
-
 def _status_value(response) -> str:
     status = getattr(response, "status", None)
     value = getattr(status, "value", status)
@@ -226,7 +192,6 @@ class _PrefetchWindowController:
         connector,
         *,
         max_blocks: int,
-        max_inflight: int,
         max_staged: int,
         scatter_channels,
         unconsumed_ttl_s: float = 60.0,
@@ -234,8 +199,7 @@ class _PrefetchWindowController:
     ):
         self._connector = connector
         self.max_blocks = int(max_blocks)
-        self.max_inflight = int(max_inflight)
-        self.max_staged = max(int(max_staged), int(max_inflight))
+        self.max_staged = int(max_staged)
         self._scatter_channels = scatter_channels
         self._unconsumed_ttl_s = float(unconsumed_ttl_s)
         self._reset_drain_timeout_s = max(0.0, float(reset_drain_timeout_s))
@@ -278,24 +242,19 @@ class _PrefetchWindowController:
         backend_terminal_tids: AbstractSet[int] = frozenset(),
         new_unconsumed_blocks: int = 0,
         evicted_unconsumed_rids: AbstractSet[str] = frozenset(),
-    ) -> tuple[int, int]:
-        """Return ``(inflight_slots, active_blocks)`` from backend ledger."""
-        inflight = 0
+    ) -> int:
+        """Return active blocks reserved in backend ledger."""
         blocks = int(new_unconsumed_blocks)
         for tid, task in self._running_tasks.items():
-            if tid in backend_terminal_tids:
-                continue
-            inflight += 1
-            blocks += task.blocks
+            if tid not in backend_terminal_tids:
+                blocks += task.blocks
         for u_rid, unc in self._unconsumed.items():
-            if u_rid in evicted_unconsumed_rids:
-                continue
-            blocks += unc.blocks
-        return inflight, blocks
+            if u_rid not in evicted_unconsumed_rids:
+                blocks += unc.blocks
+        return blocks
 
     def _sync_stats(self) -> None:
-        _, active_blocks = self._usage()
-        self._connector._window_active_blocks_sum = active_blocks
+        self._connector._window_active_blocks_sum = self._usage()
 
     def _has_active_req_key(self, req_key: str) -> bool:
         for task in self._running_tasks.values():
@@ -416,7 +375,7 @@ class _PrefetchWindowController:
 
         Never touches collective scatter, ``_ongoing_prefetches``, or
         ``_staged``, so it cannot cause cross-rank divergence or block
-        admission. Respects ``max_blocks`` / ``max_inflight`` budget and
+        admission. Respects ``max_blocks`` budget and
         releases its local ``get_match`` probe immediately via ``cancel``.
         When ``skip_probe=True`` (caller already observed live L2 miss in the
         current step), skips the redundant ``get_match`` probe.
@@ -444,9 +403,7 @@ class _PrefetchWindowController:
             return 0, False
 
         blocks = self._tokens_to_blocks(token_count)
-        inflight, active_blocks = self._usage()
-        if self.max_inflight > 0 and inflight >= self.max_inflight:
-            return 0, False
+        active_blocks = self._usage()
         if self.max_blocks > 0 and active_blocks + blocks > self.max_blocks:
             return 0, False
 
@@ -542,18 +499,16 @@ class _PrefetchWindowController:
         if not allow_new:
             return _DEFER_BUDGET
 
-        inflight, active_blocks = self._usage(
+        active_blocks = self._usage(
             backend_terminal_tids=backend_terminal_tids,
             new_unconsumed_blocks=new_unconsumed_blocks,
             evicted_unconsumed_rids=evicted_unconsumed_rids,
         )
-        inflight_ok = self.max_inflight <= 0 or inflight < self.max_inflight
-        blocks_ok = (
-            self.max_blocks <= 0
-            or active_blocks == 0
-            or active_blocks + blocks <= self.max_blocks
-        )
-        if not (inflight_ok and blocks_ok):
+        if (
+            self.max_blocks > 0
+            and active_blocks > 0
+            and active_blocks + blocks > self.max_blocks
+        ):
             return _DEFER_BUDGET
 
         try:
@@ -867,7 +822,7 @@ class _PrefetchWindowController:
         )
         if remaining_staged and prior_unconsumed and running_inflight == 0:
             head_blocks = remaining_staged[0].blocks
-            _, projected = self._usage(
+            projected = self._usage(
                 backend_terminal_tids=backend_terminal_tids,
                 new_unconsumed_blocks=new_unconsumed_blocks,
                 evicted_unconsumed_rids=set(evicted),
@@ -890,26 +845,22 @@ class _PrefetchWindowController:
         max_promotions: Optional[int] = None,
     ) -> list[tuple[str, int, int, str]]:
         promoted: list[tuple[str, int, int, str]] = []
-        sim_extra_inflight = 0
         sim_extra_blocks = 0
         for s_rid, staged in list(self._staged.items()):
             if s_rid in skip_rids:
                 continue
             if max_promotions is not None and len(promoted) >= max_promotions:
                 break
-            inflight, active_blocks = self._usage(
+            active_blocks = self._usage(
                 backend_terminal_tids=backend_terminal_tids,
                 new_unconsumed_blocks=new_unconsumed_blocks + sim_extra_blocks,
                 evicted_unconsumed_rids=evicted_unconsumed_rids,
             )
-            inflight += sim_extra_inflight
-            inflight_ok = self.max_inflight <= 0 or inflight < self.max_inflight
-            blocks_ok = (
-                self.max_blocks <= 0
-                or active_blocks == 0
-                or active_blocks + staged.blocks <= self.max_blocks
-            )
-            if not (inflight_ok and blocks_ok):
+            if (
+                self.max_blocks > 0
+                and active_blocks > 0
+                and active_blocks + staged.blocks > self.max_blocks
+            ):
                 break
             res = self._admit_and_launch_on_leader(
                 s_rid,
@@ -929,7 +880,6 @@ class _PrefetchWindowController:
             tid, planned, err = res
             promoted.append((s_rid, tid, planned, err))
             if tid >= 0:
-                sim_extra_inflight += 1
                 sim_extra_blocks += staged.blocks
             elif err in ("l1_hit_skip", "l2_hit_skip"):
                 continue
@@ -1090,19 +1040,9 @@ class _PrefetchWindowController:
             sim_blocks = 0
             for _idx, rid, token_ids, req_key, namespace, count, blocks, _ctx in pending:
                 item_allow_new = not fifo_blocked
-                if item_allow_new:
-                    inflight, active_blocks = self._usage(
-                        new_unconsumed_blocks=sim_blocks
-                    )
-                    inflight += launched
-                    if (
-                        (self.max_inflight > 0 and inflight >= self.max_inflight)
-                        or (
-                            self.max_blocks > 0
-                            and active_blocks > 0
-                            and active_blocks + blocks > self.max_blocks
-                        )
-                    ):
+                if item_allow_new and self.max_blocks > 0:
+                    active_blocks = self._usage(new_unconsumed_blocks=sim_blocks)
+                    if active_blocks > 0 and active_blocks + blocks > self.max_blocks:
                         item_allow_new = False
                 res = self._admit_and_launch_on_leader(
                     rid,
@@ -1234,13 +1174,6 @@ class _PrefetchWindowController:
             # deterministic state — never on rank-local clocks.
             head_rid = next(iter(self._staged))
             if rid != head_rid:
-                return False
-            if (
-                self.max_blocks <= 0
-                and self.max_inflight > 0
-                and len(c._ongoing_prefetches) >= self.max_inflight
-                and getattr(c, "_prefetch_wait_s", None) is None
-            ):
                 return False
 
             payload: dict[str, Any] = {
@@ -1457,10 +1390,8 @@ class _PrefetchWindowController:
         c._orig_reset()
 
 
-def install_prefetch_window(
-    connector, *, max_blocks=None, max_inflight=None
-) -> tuple[int, int]:
-    """Attach single-threaded inflight and optional block-budget gating."""
+def install_prefetch_window(connector, *, max_blocks=None) -> int:
+    """Attach single-threaded sliding Host L2 block-budget gating."""
     num_cpu_blocks = int(
         getattr(getattr(connector, "cache_config", None), "num_cpu_blocks", 0) or 0
     )
@@ -1469,17 +1400,12 @@ def install_prefetch_window(
             os.environ.get("FLEXKV_L3_PREFETCH_MAX_BLOCKS"),
             num_cpu_blocks=num_cpu_blocks,
         )
-    if max_inflight is None:
-        max_inflight = parse_prefetch_max_inflight(
-            os.environ.get("FLEXKV_L3_PREFETCH_MAX_INFLIGHT")
-        )
-    if int(max_blocks) < 0 or int(max_inflight) < 0:
-        raise ValueError("max_blocks and max_inflight must be nonnegative")
+    if int(max_blocks) < 0:
+        raise ValueError("max_blocks must be nonnegative")
 
     connector._prefetch_max_blocks = int(max_blocks)
-    connector._prefetch_max_inflight = int(max_inflight)
-    if connector._prefetch_max_blocks <= 0 and connector._prefetch_max_inflight <= 0:
-        return 0, 0
+    if connector._prefetch_max_blocks <= 0:
+        return 0
 
     max_staged = int(os.environ.get("FLEXKV_L3_PREFETCH_MAX_STAGED", "512"))
     if max_staged <= 0:
@@ -1496,7 +1422,6 @@ def install_prefetch_window(
     ctrl = _PrefetchWindowController(
         connector,
         max_blocks=int(max_blocks),
-        max_inflight=int(max_inflight),
         max_staged=max_staged,
         scatter_channels=scatter_channels,
         unconsumed_ttl_s=float(
@@ -1569,14 +1494,13 @@ def install_prefetch_window(
             connector.lookup_kv_batch = wrapped_lookup_kv_batch
         logger.info(
             "[FlexKV] L3 prefetch block window enabled: max_blocks=%d "
-            "(num_cpu_blocks=%d, max_inflight=%d, max_staged=%d)",
+            "(num_cpu_blocks=%d, max_staged=%d)",
             connector._prefetch_max_blocks,
             num_cpu_blocks,
-            connector._prefetch_max_inflight,
             connector._prefetch_max_staged,
         )
 
-    return int(connector._prefetch_max_inflight), int(connector._prefetch_max_blocks)
+    return int(connector._prefetch_max_blocks)
 
 
 install_prefetch_block_window = install_prefetch_window

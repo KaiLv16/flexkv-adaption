@@ -1,4 +1,4 @@
-"""Standalone tests for single-threaded FLEXKV_L3_PREFETCH_MAX_BLOCKS / MAX_INFLIGHT and lookahead warmup."""
+"""Standalone tests for single-threaded FLEXKV_L3_PREFETCH_MAX_BLOCKS and lookahead warmup."""
 
 import importlib.util
 from pathlib import Path
@@ -139,29 +139,14 @@ class TestPrefetchWindowParsers(unittest.TestCase):
         with self.assertRaises(ValueError):
             pw.parse_prefetch_max_blocks("invalid", 100)
 
-    def test_parse_prefetch_max_inflight(self):
-        self.assertEqual(pw.parse_prefetch_max_inflight(None, 16), 0)
-        self.assertEqual(pw.parse_prefetch_max_inflight("", 16), 0)
-        self.assertEqual(pw.parse_prefetch_max_inflight("0", 16), 0)
-        self.assertEqual(pw.parse_prefetch_max_inflight("12", 16), 12)
-        self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", 16), 16)
-        self.assertEqual(pw.parse_prefetch_max_inflight("MAX_RUNNING_REQUESTS", 24), 24)
-        self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", None), 64)
-        self.assertEqual(pw.parse_prefetch_max_inflight("max_running_requests", 0), 64)
-        with self.assertRaises(ValueError):
-            pw.parse_prefetch_max_inflight("-2", 16)
-        with self.assertRaises(ValueError):
-            pw.parse_prefetch_max_inflight("abc", 16)
-
-
 class TestPrefetchWindowGating(unittest.TestCase):
-    def test_inflight_staging_and_fifo_promotion_batch(self):
-        c = _DummyConnector()
+    def test_block_window_staging_and_fifo_promotion_batch(self):
+        c = _DummyConnector(num_cpu_blocks=20, page_size=64)
         c.kv_manager.prefetch_async.side_effect = [(10, 128), (11, 128), (12, 128), (13, 128)]
-        inflight, blocks = pw.install_prefetch_window(c, max_blocks=0, max_inflight=2)
-        self.assertEqual((inflight, blocks), (2, 0))
-        self.assertNotIn("lookup_kv", c.__dict__)
-        self.assertNotIn("lookup_kv_batch", c.__dict__)
+        blocks = pw.install_prefetch_window(c, max_blocks=4)
+        self.assertEqual(blocks, 4)
+        self.assertIn("lookup_kv", c.__dict__)
+        self.assertIn("lookup_kv_batch", c.__dict__)
 
         items = [
             (f"k{i}", np.arange(128, dtype=np.int64), f"req-{i}", None)
@@ -181,6 +166,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
         done_flags = c.poll_prefetch_batch(["k0", "k1", "k2", "k3"])
         self.assertEqual(done_flags, [True, False, False, False])
         self.assertEqual(c.pop_prefetch_loaded_tokens("k0"), 128)
+        c.lookup_kv([1, 2], None, rid="k0", sglang_req_id="req-0")
+        c.poll_prefetch_batch(["k1", "k2", "k3"])
         self.assertEqual(set(c._ongoing_prefetches), {"k1", "k2"})
         self.assertEqual(list(c._staged_prefetches), ["k3"])
 
@@ -191,8 +178,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_block_window_admission_lookup_release_and_ttl(self):
         c = _DummyConnector(num_cpu_blocks=20, page_size=64)
         c.kv_manager.prefetch_async.side_effect = [(1, 256), (2, 256), (3, 256), (4, 1024)]
-        inflight, blocks = pw.install_prefetch_window(c, max_blocks=8, max_inflight=4)
-        self.assertEqual((inflight, blocks), (4, 8))
+        blocks = pw.install_prefetch_window(c, max_blocks=8)
+        self.assertEqual(blocks, 8)
         self.assertIn("lookup_kv", c.__dict__)
         self.assertIn("lookup_kv_batch", c.__dict__)
 
@@ -230,8 +217,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
         follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=20, page_size=64)
         leader.kv_manager.prefetch_async.side_effect = [(10, 384), (11, 384)]
 
-        pw.install_prefetch_window(leader, max_blocks=8, max_inflight=4)
-        pw.install_prefetch_window(follower, max_blocks=8, max_inflight=4)
+        pw.install_prefetch_window(leader, max_blocks=8)
+        pw.install_prefetch_window(follower, max_blocks=8)
 
         leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
 
@@ -266,20 +253,19 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertEqual(leader._prefetch_window._unconsumed, {})
         self.assertEqual(follower._prefetch_window._unconsumed, {})
 
-    def test_disabled_when_both_limits_zero(self):
+    def test_disabled_when_max_blocks_zero(self):
         c = _DummyConnector()
-        inflight, blocks = pw.install_prefetch_window(c, max_blocks=0, max_inflight=0)
-        self.assertEqual((inflight, blocks), (0, 0))
+        blocks = pw.install_prefetch_window(c, max_blocks=0)
+        self.assertEqual(blocks, 0)
         self.assertEqual(c._prefetch_max_blocks, 0)
-        self.assertEqual(c._prefetch_max_inflight, 0)
         self.assertNotIn("prefetch_async", c.__dict__)
         self.assertNotIn("lookup_kv", c.__dict__)
 
     def test_block_window_only_allows_unlimited_inflight(self):
         c = _DummyConnector(num_cpu_blocks=20, page_size=64)
         c.kv_manager.prefetch_async.side_effect = [(1, 64), (2, 64), (3, 64), (4, 64)]
-        inflight, blocks = pw.install_prefetch_window(c, max_blocks=3, max_inflight=0)
-        self.assertEqual((inflight, blocks), (0, 3))
+        blocks = pw.install_prefetch_window(c, max_blocks=3)
+        self.assertEqual(blocks, 3)
         tids = [
             c.prefetch_async(f"k{i}", np.arange(64, dtype=np.int64), sglang_req_id=f"r{i}")
             for i in range(4)
@@ -293,7 +279,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
         c._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
         c.kv_manager.prefetch_async.side_effect = [(80, 256), (81, 128), (82, 128)]
-        pw.install_prefetch_window(c, max_blocks=4, max_inflight=4)
+        pw.install_prefetch_window(c, max_blocks=4)
 
         self.assertEqual(
             c.prefetch_async("k0", np.arange(4 * 64, dtype=np.int64), sglang_req_id="r0"),
@@ -324,7 +310,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c2 = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
         c2._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
         c2.kv_manager.prefetch_async.side_effect = [(90, 256), (91, 128), (92, 128)]
-        pw.install_prefetch_window(c2, max_blocks=4, max_inflight=4)
+        pw.install_prefetch_window(c2, max_blocks=4)
         self.assertEqual(
             c2.prefetch_async("k0", np.arange(4 * 64, dtype=np.int64), sglang_req_id="r0"),
             90,
@@ -356,8 +342,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
         follower._prefetch_wait_s = 1.0
         leader.kv_manager.prefetch_async.side_effect = [(400, 64)]
 
-        pw.install_prefetch_window(leader, max_blocks=1, max_inflight=1)
-        pw.install_prefetch_window(follower, max_blocks=1, max_inflight=1)
+        pw.install_prefetch_window(leader, max_blocks=1)
+        pw.install_prefetch_window(follower, max_blocks=1)
 
         sent = []
 
@@ -404,7 +390,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c._prefetch_wait_s = 0.05
         c.sticky_cancel_tids.add(700)
         c.kv_manager.prefetch_async.side_effect = [(700, 64), (701, 64)]
-        pw.install_prefetch_window(c, max_blocks=1, max_inflight=1)
+        pw.install_prefetch_window(c, max_blocks=1)
 
         tokens = np.arange(64, dtype=np.int64)
         self.assertEqual(c.prefetch_async("k0", tokens, sglang_req_id="r0"), 700)
@@ -432,7 +418,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c = _DummyConnector(num_cpu_blocks=20, page_size=64)
         c.sticky_cancel_tids.add(800)
         c.kv_manager.prefetch_async.side_effect = [(800, 64), (801, 64)]
-        pw.install_prefetch_window(c, max_blocks=1, max_inflight=1)
+        pw.install_prefetch_window(c, max_blocks=1)
         c._prefetch_window._reset_drain_timeout_s = 0.02
 
         tokens = np.arange(64, dtype=np.int64)
@@ -455,8 +441,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_probe_l2_and_warmup_l3_leader_only_zero_scatter_and_budgeted(self):
         leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=20, page_size=64)
         follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=20, page_size=64)
-        pw.install_prefetch_window(leader, max_blocks=8, max_inflight=4)
-        pw.install_prefetch_window(follower, max_blocks=8, max_inflight=4)
+        pw.install_prefetch_window(leader, max_blocks=8)
+        pw.install_prefetch_window(follower, max_blocks=8)
 
         tokens = np.arange(256, dtype=np.int64)
 
@@ -523,7 +509,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         # Direction A: lookup_kv miss while a 4-block warmup/prefetch is still running
         # MUST NOT zero its in-flight blocks or admit a second 4-block task into a 4-block window.
         c = _DummyConnector(num_cpu_blocks=20, page_size=64)
-        pw.install_prefetch_window(c, max_blocks=4, max_inflight=4)
+        pw.install_prefetch_window(c, max_blocks=4)
         tokens = np.arange(256, dtype=np.int64)  # 4 blocks
 
         c.kv_manager.prefetch_async.return_value = (1001, 256)
@@ -590,7 +576,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c.kv_manager.prefetch_async.side_effect = [(900, 64)] + [
             (901 + i, 64) for i in range(16)
         ]
-        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+        pw.install_prefetch_window(c, max_blocks=64)
         tokens = np.arange(64, dtype=np.int64)
 
         self.assertEqual(c.prefetch_async("k_old", tokens, sglang_req_id="r_old"), 900)
@@ -614,7 +600,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_prefetch_propagates_l2_hit_tokens_when_l3_loaded_is_zero(self):
         c = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c.kv_manager.prefetch_async.side_effect = [(2001, 0), (2002, 128)]
-        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+        pw.install_prefetch_window(c, max_blocks=64)
         tokens = np.arange(256, dtype=np.int64)
 
         # Single-request path: L3 loaded 0, but local Host L2 already had 192 tokens.
@@ -648,7 +634,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_empty_materialized_tokens_skips_prefetch_cleanly_in_single_and_batch(self):
         c = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c.kv_manager.prefetch_async.return_value = (3001, 128)
-        pw.install_prefetch_window(c, max_blocks=64, max_inflight=32)
+        pw.install_prefetch_window(c, max_blocks=64)
 
         class _LazyEmpty:
             def __len__(self):
@@ -680,7 +666,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         c = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c.kv_manager.prefetch_async.return_value = (4001, 128)
         # Window holds only 2 blocks (= 128 tokens); one cold request fills it.
-        pw.install_prefetch_window(c, max_blocks=2, max_inflight=1)
+        pw.install_prefetch_window(c, max_blocks=2)
         cold_tokens = np.arange(128, dtype=np.int64)
         self.assertEqual(
             c.prefetch_async("k_cold", cold_tokens, sglang_req_id="r_cold"),
@@ -727,7 +713,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_poll_does_not_rescan_staged_l1_and_cancel_releases_without_evicting_unconsumed(self):
         c = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c.kv_manager.prefetch_async.side_effect = [(6001, 128), (6002, 128)]
-        pw.install_prefetch_window(c, max_blocks=2, max_inflight=1)
+        pw.install_prefetch_window(c, max_blocks=2)
         cold_tokens = np.arange(128, dtype=np.int64)
 
         # 1) Fill window with an inflight cold request k_run.
@@ -771,7 +757,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         #    re-checks is_l1_full_hit() before launching and skips kv_manager.prefetch_async.
         c2 = _DummyConnector(num_cpu_blocks=256, page_size=64)
         c2.kv_manager.prefetch_async.side_effect = [(7001, 128), (7002, 128)]
-        pw.install_prefetch_window(c2, max_blocks=2, max_inflight=1)
+        pw.install_prefetch_window(c2, max_blocks=2)
         self.assertEqual(c2.prefetch_async("k1", cold_tokens, sglang_req_id="r1"), 7001)
 
         hot_now = [False]
@@ -814,7 +800,7 @@ class TestPrefetchWindowGating(unittest.TestCase):
         prev_backoff = os.environ.get("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF")
         os.environ["FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF"] = "1"
         try:
-            pw.install_prefetch_window(c, max_blocks=64, max_inflight=16)
+            pw.install_prefetch_window(c, max_blocks=64)
         finally:
             if prev_backoff is None:
                 os.environ.pop("FLEXKV_L3_PROBE_ADAPTIVE_BACKOFF", None)
@@ -851,8 +837,8 @@ class TestPrefetchWindowGating(unittest.TestCase):
     def test_fast_harvest_local_completed_empty_graph_prefetch_single_and_batch(self):
         leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
         follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=256, page_size=64)
-        pw.install_prefetch_window(leader, max_blocks=64, max_inflight=32)
-        pw.install_prefetch_window(follower, max_blocks=64, max_inflight=32)
+        pw.install_prefetch_window(leader, max_blocks=64)
+        pw.install_prefetch_window(follower, max_blocks=64)
 
         leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
         tasks_dict = {
