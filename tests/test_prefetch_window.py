@@ -1043,6 +1043,32 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertNotIn(10, mgr._terminal_tasks)
         self.assertIn(12, mgr.tasks)
 
+    def test_window_batch_projects_once_and_releases_matching_blocks(self):
+        c = _DummyConnector(page_size=64)
+        pw.install_prefetch_window(c, max_blocks=128)
+        w = c._prefetch_window
+        w._usage = MagicMock(wraps=w._usage)
+        c.kv_manager.prefetch_async.side_effect = range(32)
+        c.kv_manager.harvest_zero_op_prefetches.return_value = {}
+        rows = [(str(i), np.arange(256), 256, f"req{i}", None) for i in range(32)]
+        self.assertEqual(c.prefetch_batch_async(rows), list(range(32)))
+        self.assertEqual(w._usage.call_count, 1)
+        self.assertEqual(c._window_active_blocks_sum, 128)
+        c.kv_manager.try_wait.return_value = {
+            i: SimpleNamespace(status="success", return_mask=np.ones(128, dtype=bool))
+            for i in range(32)
+        }
+        self.assertTrue(all(c.poll_prefetch_batch([r[0] for r in rows])))
+        self.assertEqual(c._window_active_blocks_sum, 64)
+        c.lookup_kv_batch([(f"key{i}", None, 0, 256, f"req{i}", None) for i in range(16)])
+        self.assertEqual(c._window_active_blocks_sum, 32)
+        self.assertEqual(set(w._unconsumed), {str(i) for i in range(16, 32)})
+        c.cancel_prefetch("20")
+        c.cancel_prefetch("20")
+        self.assertEqual(c._window_active_blocks_sum, 30)
+        c.reset()
+        self.assertEqual(c._window_active_blocks_sum, 0)
+
     def test_batch_harvest_flushes_before_defer_and_promoted_l1_skip_marks_rid(self):
         # P1: Tight window (max_blocks=4) with zero-op L2 hit A (4 blocks) + L3 miss B (4 blocks).
         # Harvesting A on budget pressure frees its 4 blocks so B launches immediately instead of staging.

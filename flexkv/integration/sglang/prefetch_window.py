@@ -210,13 +210,12 @@ class _PrefetchWindowController:
         # --- Ledger 2: Replicated request wait state ---
         self._staged: dict[str, _StagedPrefetch] = {}
         self._token_counts: dict[str, int] = {}
-        self._consumed_since_poll = False
         self._next_virtual_id = 1_000_000_000
         self._last_bg_reap_mono: float = 0.0
         self._last_bg_reap_tids: tuple[int, ...] = ()
         self._bg_reap_coalesce_s: float = 0.05
 
-        # Derived observability mirror.
+        # Single owner: changes only on ledger insertion/removal or reset.
         connector._window_active_blocks_sum = 0
 
     # ------------------------------------------------------------------
@@ -243,18 +242,28 @@ class _PrefetchWindowController:
         new_unconsumed_blocks: int = 0,
         evicted_unconsumed_rids: AbstractSet[str] = frozenset(),
     ) -> int:
-        """Return active blocks reserved in backend ledger."""
-        blocks = int(new_unconsumed_blocks)
-        for tid, task in self._running_tasks.items():
-            if tid not in backend_terminal_tids:
-                blocks += task.blocks
-        for u_rid, unc in self._unconsumed.items():
-            if u_rid not in evicted_unconsumed_rids:
-                blocks += unc.blocks
+        """Project only the changes pending this poll's scatter."""
+        blocks = self._connector._window_active_blocks_sum + new_unconsumed_blocks
+        for tid in backend_terminal_tids:
+            if tid in self._running_tasks:
+                blocks -= self._running_tasks[tid].blocks
+        for rid in evicted_unconsumed_rids:
+            if rid in self._unconsumed:
+                blocks -= self._unconsumed[rid].blocks
         return blocks
 
-    def _sync_stats(self) -> None:
-        self._connector._window_active_blocks_sum = self._usage()
+    def _record_blocks(self, ledger, key, entry) -> None:
+        previous = ledger.get(key)
+        ledger[key] = entry
+        self._connector._window_active_blocks_sum += entry.blocks - (
+            previous.blocks if previous is not None else 0
+        )
+
+    def _pop_blocks(self, ledger, key):
+        entry = ledger.pop(key, None)
+        if entry is not None:
+            self._connector._window_active_blocks_sum -= entry.blocks
+        return entry
 
     def _has_active_req_key(self, req_key: str) -> bool:
         for task in self._running_tasks.values():
@@ -284,7 +293,7 @@ class _PrefetchWindowController:
             status = _status_value(resp)
             if status not in _TERMINAL_STATUSES:
                 continue
-            task = self._running_tasks.pop(tid, None)
+            task = self._pop_blocks(self._running_tasks, tid)
             if task is not None:
                 reaped += 1
                 if (
@@ -299,14 +308,13 @@ class _PrefetchWindowController:
                         actual_blocks = self._actual_loaded_blocks(task, loaded_tokens)
                         if actual_blocks > 0:
                             u_key = f"__warmup__:{task.req_key}"
-                            self._unconsumed[u_key] = _UnconsumedBlocks(
+                            entry = _UnconsumedBlocks(
                                 rid=u_key,
                                 req_key=task.req_key,
                                 blocks=actual_blocks,
                                 created_mono=now,
                             )
-        if reaped:
-            self._sync_stats()
+                            self._record_blocks(self._unconsumed, u_key, entry)
         self._last_bg_reap_mono = now
         self._last_bg_reap_tids = tuple(
             tid
@@ -450,7 +458,7 @@ class _PrefetchWindowController:
         if tid < 0:
             return l2_hit, False
 
-        self._running_tasks[tid] = _BackendTask(
+        entry = _BackendTask(
             task_id=tid,
             req_key=req_key,
             rid=None,
@@ -458,36 +466,20 @@ class _PrefetchWindowController:
             planned_tokens=planned,
             is_warmup=True,
         )
-        self._sync_stats()
+        self._record_blocks(self._running_tasks, tid, entry)
         return l2_hit, True
 
     # ------------------------------------------------------------------
     # Foreground admission & launch (leader main thread)
     # ------------------------------------------------------------------
 
-    def _admit_and_launch_on_leader(
-        self,
-        rid: str,
-        token_ids,
-        count: int,
-        blocks: int,
-        namespace,
-        req_key: str,
-        *,
-        allow_new: bool,
-        backend_terminal_tids: AbstractSet[int] = frozenset(),
-        new_unconsumed_blocks: int = 0,
-        evicted_unconsumed_rids: AbstractSet[str] = frozenset(),
-        reap_bg: bool = True,
-    ):
-        c = self._connector
-        if reap_bg:
-            self._reap_background_tasks_on_leader(force=False)
+    def _fits_window(self, active: int, blocks: int) -> bool:
+        # An oversized FIFO head may run alone to guarantee progress.
+        return self.max_blocks <= 0 or active == 0 or active + blocks <= self.max_blocks
 
-        # Evaluate cheap read-only L1 full-hit skip BEFORE checking FIFO or
-        # window budget so an already-resident request is never staged behind
-        # cold requests when the prefetch window is full, and a promoted staged
-        # request re-verifies L1 freshness right before launching an L3 RPC.
+    def _launch_on_leader(self, token_ids, count: int, namespace, *, allow_new: bool):
+        c = self._connector
+        # A fresh L1 hit bypasses FIFO even when the window is full.
         skip_fn = getattr(token_ids, "is_l1_full_hit", None)
         if callable(skip_fn):
             try:
@@ -497,18 +489,6 @@ class _PrefetchWindowController:
                 return -1, 0, str(exc)
 
         if not allow_new:
-            return _DEFER_BUDGET
-
-        active_blocks = self._usage(
-            backend_terminal_tids=backend_terminal_tids,
-            new_unconsumed_blocks=new_unconsumed_blocks,
-            evicted_unconsumed_rids=evicted_unconsumed_rids,
-        )
-        if (
-            self.max_blocks > 0
-            and active_blocks > 0
-            and active_blocks + blocks > self.max_blocks
-        ):
             return _DEFER_BUDGET
 
         try:
@@ -566,14 +546,14 @@ class _PrefetchWindowController:
         if isinstance(l1_skipped, set):
             l1_skipped.discard(rid)
         self._token_counts[rid] = int(count)
-        self._running_tasks[tid] = _BackendTask(
+        entry = _BackendTask(
             task_id=tid,
             req_key=req_key,
             rid=rid,
             blocks=blocks,
             planned_tokens=planned_tokens,
         )
-        self._sync_stats()
+        self._record_blocks(self._running_tasks, tid, entry)
         if c._sync_ctx.is_sync_leader:
             c._log_cache_op(context, "launch", "running", tokens=int(count))
 
@@ -598,16 +578,17 @@ class _PrefetchWindowController:
 
         if task_id is not None:
             if backend_terminal:
-                task = self._running_tasks.pop(task_id, None)
+                task = self._pop_blocks(self._running_tasks, task_id)
                 if status == "success" and self.max_blocks > 0:
                     actual_blocks = self._actual_loaded_blocks(task, loaded_tokens)
                     if actual_blocks > 0 and task is not None:
-                        self._unconsumed[rid] = _UnconsumedBlocks(
+                        entry = _UnconsumedBlocks(
                             rid=rid,
                             req_key=task.req_key,
                             blocks=actual_blocks,
                             created_mono=now_mono,
                         )
+                        self._record_blocks(self._unconsumed, rid, entry)
             else:
                 # Timed out on request side while still draining in FlexKV backend:
                 # retain inflight + block occupancy until try_wait() confirms termination.
@@ -615,7 +596,6 @@ class _PrefetchWindowController:
                 if task is not None:
                     task.cancelled = True
                     task.rid = None
-            self._sync_stats()
 
         context = c._pop_context("_prefetch_contexts", rid, "prefetch", task_id)
         if c._sync_ctx.is_sync_leader:
@@ -770,37 +750,21 @@ class _PrefetchWindowController:
             )
 
     def _release_evicted_unconsumed(self, evicted_rids) -> None:
-        if not evicted_rids:
-            return
-        changed = False
         for rid in evicted_rids:
-            if self._unconsumed.pop(rid, None) is not None:
-                changed = True
-        if changed:
-            self._sync_stats()
+            self._pop_blocks(self._unconsumed, rid)
 
-    def release_by_req_id(self, sglang_req_id, rid=None) -> int:
-        if self.max_blocks <= 0:
-            return 0
-        target = (
-            str(sglang_req_id)
-            if sglang_req_id is not None and sglang_req_id is not _UNSET_SENTINEL
-            else None
-        )
-        freed = 0
-        for u_rid in list(self._unconsumed):
-            if u_rid in self._staged:
-                continue
-            unc = self._unconsumed[u_rid]
-            if (rid is not None and u_rid == rid) or (
-                target is not None and unc.req_key == target
-            ):
-                freed += unc.blocks
-                del self._unconsumed[u_rid]
-        if freed > 0:
-            self._consumed_since_poll = True
-            self._sync_stats()
-        return freed
+    def release_consumed(self, lookups) -> None:
+        """Return window credits for a whole lookup batch in one pass."""
+        if not self._unconsumed:
+            return
+        keys, targets = set(), set()
+        for rid, req_id in lookups:
+            keys.add(rid)
+            if req_id is not None and req_id is not _UNSET_SENTINEL:
+                targets.add(str(req_id))
+        for rid, entry in list(self._unconsumed.items()):
+            if rid not in self._staged and (rid in keys or entry.req_key in targets):
+                self._pop_blocks(self._unconsumed, rid)
 
     # ------------------------------------------------------------------
     # Leader-side poll helpers
@@ -918,38 +882,23 @@ class _PrefetchWindowController:
         max_promotions: Optional[int] = None,
     ) -> list[tuple[str, int, int, str]]:
         promoted: list[tuple[str, int, int, str]] = []
-        sim_extra_blocks = 0
+        if not self._staged:
+            return promoted
+        active_blocks = self._usage(
+            backend_terminal_tids=backend_terminal_tids,
+            new_unconsumed_blocks=new_unconsumed_blocks,
+            evicted_unconsumed_rids=evicted_unconsumed_rids,
+        )
         for s_rid, staged in list(self._staged.items()):
             if s_rid in skip_rids:
                 continue
             if max_promotions is not None and len(promoted) >= max_promotions:
                 break
-            active_blocks = self._usage(
-                backend_terminal_tids=backend_terminal_tids,
-                new_unconsumed_blocks=new_unconsumed_blocks + sim_extra_blocks,
-                evicted_unconsumed_rids=evicted_unconsumed_rids,
-            )
-            if (
-                self.max_blocks > 0
-                and active_blocks > 0
-                and active_blocks + staged.blocks > self.max_blocks
-            ):
+            if not self._fits_window(active_blocks, staged.blocks):
                 break
-            res = self._admit_and_launch_on_leader(
-                s_rid,
-                staged.token_ids,
-                staged.count,
-                staged.blocks,
-                staged.namespace,
-                staged.req_key,
-                allow_new=True,
-                backend_terminal_tids=backend_terminal_tids,
-                new_unconsumed_blocks=new_unconsumed_blocks + sim_extra_blocks,
-                evicted_unconsumed_rids=evicted_unconsumed_rids,
-                reap_bg=False,
+            res = self._launch_on_leader(
+                staged.token_ids, staged.count, staged.namespace, allow_new=True
             )
-            if res is _DEFER_BUDGET:
-                break
             tid, planned, err = res
             if tid >= 0 and planned == 0:
                 harvested = self._harvest_zero_op_prefetches_on_leader([tid])
@@ -957,7 +906,7 @@ class _PrefetchWindowController:
                     tid, planned, err = -1, int(harvested[tid]), "l2_hit_skip"
             promoted.append((s_rid, tid, planned, err))
             if tid >= 0:
-                sim_extra_blocks += staged.blocks
+                active_blocks += staged.blocks
             elif err in ("l1_hit_skip", "l2_hit_skip"):
                 continue
             else:
@@ -1001,14 +950,10 @@ class _PrefetchWindowController:
 
         payload = {"task_id": -1, "planned_tokens": 0, "staged": False, "error": ""}
         if c._sync_ctx.is_sync_leader and c.kv_manager is not None:
-            res = self._admit_and_launch_on_leader(
-                rid,
-                token_ids,
-                count,
-                blocks,
-                namespace,
-                req_key,
-                allow_new=not self._staged,
+            self._reap_background_tasks_on_leader(force=False)
+            res = self._launch_on_leader(
+                token_ids, count, namespace,
+                allow_new=not self._staged and self._fits_window(self._usage(), blocks),
             )
             if res is not _DEFER_BUDGET:
                 tid, planned, err = res
@@ -1091,11 +1036,11 @@ class _PrefetchWindowController:
             sim_staged = len(self._staged)
             fifo_blocked = sim_staged > 0
             launched = 0
-            sim_blocks = 0
+            active_blocks = self._usage()
             unharvested_zero_op: list[tuple[int, int, int]] = []
 
             def _flush_unharvested_zero_op() -> bool:
-                nonlocal launched, sim_blocks
+                nonlocal launched, active_blocks
                 if not unharvested_zero_op:
                     return False
                 harvested = self._harvest_zero_op_prefetches_on_leader(
@@ -1109,37 +1054,24 @@ class _PrefetchWindowController:
                             entry[0], -1, int(harvested[tid]), False, "l2_hit_skip"
                         )
                         launched = max(0, launched - 1)
-                        sim_blocks = max(0, sim_blocks - blk)
+                        active_blocks -= blk
                         freed = True
                 unharvested_zero_op.clear()
                 return freed
 
             for _idx, rid, token_ids, req_key, namespace, count, blocks, _ctx in pending:
-                item_allow_new = not fifo_blocked
-                if item_allow_new and self.max_blocks > 0:
-                    active_blocks = self._usage(new_unconsumed_blocks=sim_blocks)
-                    if active_blocks > 0 and active_blocks + blocks > self.max_blocks:
-                        if _flush_unharvested_zero_op():
-                            active_blocks = self._usage(new_unconsumed_blocks=sim_blocks)
-                        if active_blocks > 0 and active_blocks + blocks > self.max_blocks:
-                            item_allow_new = False
-                res = self._admit_and_launch_on_leader(
-                    rid,
-                    token_ids,
-                    count,
-                    blocks,
-                    namespace,
-                    req_key,
-                    allow_new=item_allow_new,
-                    new_unconsumed_blocks=sim_blocks,
-                    reap_bg=False,
+                allow_new = not fifo_blocked and self._fits_window(active_blocks, blocks)
+                if not allow_new and not fifo_blocked and _flush_unharvested_zero_op():
+                    allow_new = self._fits_window(active_blocks, blocks)
+                res = self._launch_on_leader(
+                    token_ids, count, namespace, allow_new=allow_new
                 )
                 if res is not _DEFER_BUDGET:
                     tid, planned, err = res
                     payload["entries"].append((rid, tid, planned, False, err))
                     if tid >= 0:
                         launched += 1
-                        sim_blocks += blocks
+                        active_blocks += blocks
                         if planned == 0:
                             unharvested_zero_op.append(
                                 (len(payload["entries"]) - 1, tid, blocks)
@@ -1245,8 +1177,6 @@ class _PrefetchWindowController:
                     time.monotonic(), max_promotions=1
                 )
 
-            if self.max_blocks > 0:
-                self._consumed_since_poll = False
             payload = self._scatter(
                 payload, self._scatter_channels.PREFETCH_PROGRESS, _exchange=_exchange
             )
@@ -1325,8 +1255,6 @@ class _PrefetchWindowController:
                 )
             )
 
-        if self.max_blocks > 0:
-            self._consumed_since_poll = False
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_PROGRESS)
         self._apply_window_transitions(payload, time.monotonic())
 
@@ -1338,12 +1266,11 @@ class _PrefetchWindowController:
     def cancel_prefetch(self, rid: str) -> None:
         c = self._connector
         staged = self._staged.pop(rid, None)
-        self._unconsumed.pop(rid, None)
+        self._pop_blocks(self._unconsumed, rid)
         l1_skipped = getattr(c, "_prefetch_l1_skipped_rids", None)
         if isinstance(l1_skipped, set):
             l1_skipped.discard(rid)
         if staged is not None:
-            self._sync_stats()
             if c._sync_ctx.is_sync_leader:
                 c._log_cache_op(
                     staged.context, "complete", "cancelled", reason="cancelled"
@@ -1357,15 +1284,14 @@ class _PrefetchWindowController:
                 task.cancelled = True
                 task.rid = None
         self._token_counts.pop(rid, None)
-        self._sync_stats()
         c._orig_cancel_prefetch(rid)
 
     def reset(self) -> None:
         c = self._connector
         self._staged.clear()
         self._unconsumed.clear()
+        c._window_active_blocks_sum = sum(task.blocks for task in self._running_tasks.values())
         self._token_counts.clear()
-        self._consumed_since_poll = False
         l1_skipped = getattr(c, "_prefetch_l1_skipped_rids", None)
         if isinstance(l1_skipped, set):
             l1_skipped.clear()
@@ -1375,7 +1301,6 @@ class _PrefetchWindowController:
             task.cancelled = True
             task.rid = None
             to_cancel.append(tid)
-        self._sync_stats()
 
         if c._sync_ctx.is_sync_leader:
             ongoing = [
@@ -1408,10 +1333,9 @@ class _PrefetchWindowController:
                     "backend task(s); retaining their window budget",
                     len(self._running_tasks),
                 )
-            self._sync_stats()
         else:
             self._running_tasks.clear()
-            self._sync_stats()
+            c._window_active_blocks_sum = 0
         c._orig_reset()
 
 
@@ -1501,7 +1425,7 @@ def install_prefetch_window(connector, *, max_blocks=None) -> int:
                     else (-1, 0)
                 )
             finally:
-                ctrl.release_by_req_id(sglang_req_id, rid=rid)
+                ctrl.release_consumed([(rid, sglang_req_id)])
 
         def wrapped_lookup_kv_batch(queries, *args, **kwargs):
             try:
@@ -1511,10 +1435,10 @@ def install_prefetch_window(connector, *, max_blocks=None) -> int:
                     else []
                 )
             finally:
-                for item in queries or ():
-                    req_id = item[4] if len(item) >= 5 else _UNSET_SENTINEL
-                    rid = item[0] if len(item) >= 1 else None
-                    ctrl.release_by_req_id(req_id, rid=rid)
+                ctrl.release_consumed(
+                    (item[0], item[4] if len(item) >= 5 else None)
+                    for item in queries or ()
+                )
 
         connector.lookup_kv = wrapped_lookup_kv
         if orig_lookup_kv_batch is not None:
