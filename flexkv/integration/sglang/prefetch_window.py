@@ -1213,28 +1213,23 @@ class _PrefetchWindowController:
         if len(rids) == 1 and not self._staged:
             return [self.check_prefetch_progress(rids[0])]
 
-        ongoing_ids = [
-            (rid, c._ongoing_prefetches[rid])
-            for rid in rids
-            if rid in c._ongoing_prefetches
-        ]
-        payload: dict[str, Any] = {
-            "completed": [],
-            "timed_out_staged": [],
-            "evicted_unconsumed": [],
-            "promoted": [],
-        }
-
+        payload = {}
         if c._sync_ctx.is_sync_leader and c.kv_manager is not None:
             now = time.monotonic()
+            ongoing_ids = [
+                (rid, c._ongoing_prefetches[rid])
+                for rid in rids
+                if rid in c._ongoing_prefetches
+            ]
             bg_tids = [
                 tid
                 for tid, task in self._running_tasks.items()
                 if task.cancelled or task.is_warmup
             ]
-            poll_tids = [tid for _, tid in ongoing_ids] + [
-                tid for tid in bg_tids if tid not in {t for _, t in ongoing_ids}
-            ]
+            poll_tids = [tid for _, tid in ongoing_ids]
+            if bg_tids:
+                foreground = set(poll_tids)
+                poll_tids.extend(tid for tid in bg_tids if tid not in foreground)
             responses = {}
             if poll_tids:
                 try:
@@ -1264,15 +1259,12 @@ class _PrefetchWindowController:
                                 task, loaded
                             )
 
-            payload["completed"] = completed_entries
-            payload.update(
-                self._collect_window_transitions_on_leader(
-                    now,
-                    backend_terminal_tids=backend_terminal_tids,
-                    new_unconsumed_blocks=new_unconsumed_blocks,
-                    max_promotions=None,
-                )
+            payload = self._collect_window_transitions_on_leader(
+                now,
+                backend_terminal_tids=backend_terminal_tids,
+                new_unconsumed_blocks=new_unconsumed_blocks,
             )
+            payload["completed"] = completed_entries
 
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_PROGRESS)
         self._apply_window_transitions(payload, time.monotonic())

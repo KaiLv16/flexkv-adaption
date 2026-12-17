@@ -1059,6 +1059,18 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertNotIn(10, mgr._terminal_tasks)
         self.assertIn(12, mgr.tasks)
 
+    def test_batch_poll_includes_cancelled_tasks_in_one_wait(self):
+        c = _DummyConnector(page_size=64)
+        pw.install_prefetch_window(c, max_blocks=16)
+        c.kv_manager.prefetch_async.side_effect = [(i, 64) for i in range(10, 14)]
+        c.prefetch_batch_async([(str(i), np.arange(64), 64, str(i), None) for i in range(4)])
+        c.cancel_prefetch("1")
+        c.cancel_prefetch("3")
+        c.kv_manager.try_wait.reset_mock()
+        self.assertEqual(c.poll_prefetch_batch(["0", "2"]), [False, False])
+        c.kv_manager.try_wait.assert_called_once_with(task_ids=[10, 12, 11, 13])
+        self.assertEqual(c._window_active_blocks_sum, 2)
+
     def test_window_batch_projects_once_and_releases_matching_blocks(self):
         c = _DummyConnector(page_size=64)
         pw.install_prefetch_window(c, max_blocks=128)
