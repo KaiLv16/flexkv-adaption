@@ -1252,38 +1252,29 @@ class FlexKVConnector:
             local_ok = 0
             local_error = str(exc)
 
-        # Include remote slot metadata and local counter registration in the
-        # same all-rank preflight. Nothing reaches KVManager.launch until every
-        # rank reports that it is ready to consume the leader's counter.
-        if local_ok and self._sync_ctx.should_send_slot_mapping_to_remote:
-            try:
-                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
-            except Exception as exc:  # noqa: BLE001
-                local_ok = 0
-                local_error = f"remote slot metadata failed: {exc}"
-
+        # Register counter + optional remote slot mapping in the same preflight.
         if local_ok:
+            registered_list: List[Tuple[int, bool]] = []
             try:
-                if self._sync_ctx.is_sync_leader:
-                    self.layer_done_counter.register_task(fkv_task_id, producer_id)
-                else:
-                    self.layer_done_counter.register_task_with_explicit_counter_id(
-                        fkv_task_id, producer_id
-                    )
-                registered = True
-                self.layer_done_counter.set_consumer(fkv_task_id)
-                transfer_added = True
-                local_signal_count = self.layer_done_counter.events[
-                    producer_id
-                ].pending_transfers()
-                if local_signal_count != expected_signal_count:
-                    raise RuntimeError(
-                        "FlexKV layerwise signal-count changed during registration: "
-                        f"local={local_signal_count}, leader={expected_signal_count}"
-                    )
+                member = _PreparedLayerwiseLoad(
+                    fkv_task_id, producer_id, slot_mapping_cpu, swa_slot_mapping,
+                    context, load_start_ns,
+                )
+                self._register_layerwise_members(
+                    [(rid, member)],
+                    producer_id,
+                    expected_signal_count,
+                    send_remote=self._sync_ctx.should_send_slot_mapping_to_remote,
+                    explicit_follower=not self._sync_ctx.is_sync_leader,
+                    registered=registered_list,
+                )
+                registered = bool(registered_list)
+                transfer_added = bool(registered_list and registered_list[0][1])
             except Exception as exc:  # noqa: BLE001
+                registered = bool(registered_list)
+                transfer_added = bool(registered_list and registered_list[0][1])
                 local_ok = 0
-                local_error = f"counter registration failed: {exc}"
+                local_error = str(exc)
 
         self._layerwise_generation = generation + 1
         all_ranks_ok = (
@@ -1297,9 +1288,7 @@ class FlexKVConnector:
             try:
                 if registered or transfer_added:
                     self.layer_done_counter.rollback_prepared_transfer(
-                        fkv_task_id,
-                        producer_id,
-                        transfer_added=transfer_added,
+                        fkv_task_id, producer_id, transfer_added=transfer_added,
                     )
                 elif self._sync_ctx.is_sync_leader and selected_new_counter:
                     self.layer_done_counter.abort_unregistered_selection(producer_id)
@@ -1424,6 +1413,186 @@ class FlexKVConnector:
             self._layerwise_batch_launch_error = None
         return n, producer_id
 
+    def _build_layerwise_members(
+        self,
+        items: Sequence[Tuple[str, torch.Tensor]],
+        *,
+        include_swa_in_entry: bool,
+        require_empty_prepared: bool,
+    ) -> Tuple[List[Tuple[str, _PreparedLayerwiseLoad]], List[Tuple[Any, ...]], Optional[str]]:
+        prepared = getattr(self, "_prepared_layerwise_loads", {})
+        rids = [rid for rid, _ in items]
+        members: List[Tuple[str, _PreparedLayerwiseLoad]] = []
+        entries: List[Tuple[Any, ...]] = []
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            return members, entries, "Previous layerwise batch has unknown launch status"
+        if (require_empty_prepared and prepared) or len(set(rids)) != len(rids) or (
+            not require_empty_prepared and any(rid in prepared for rid in rids)
+        ):
+            return members, entries, "Duplicate prepared layerwise load"
+        try:
+            for rid, slots in items:
+                task_id = self._pending_lookups.get(rid, -1)
+                if task_id < 0:
+                    raise RuntimeError(f"No pending FlexKV lookup for rid={rid}")
+                start_ns = time.perf_counter_ns()
+                slots_cpu = self._to_cpu_int64(slots)
+                swa_slots = self._build_swa_slot_mapping(slots)
+                context = self._pop_context(
+                    "_pending_lookup_contexts", rid, "load", task_id
+                )
+                members.append((rid, _PreparedLayerwiseLoad(
+                    task_id, -1, slots_cpu, swa_slots, context, start_ns,
+                )))
+                sig = self._slot_signature(slots_cpu) if self._cache_layer_split else None
+                if include_swa_in_entry:
+                    entries.append((
+                        rid, task_id, int(slots_cpu.numel()),
+                        0 if swa_slots is None else int(swa_slots.numel()), sig,
+                    ))
+                else:
+                    entries.append((rid, task_id, int(slots_cpu.numel()), sig))
+            if len({member.task_id for _, member in members}) != len(members):
+                raise RuntimeError("Duplicate FlexKV task in layerwise restore")
+        except Exception as exc:  # noqa: BLE001
+            return members, entries, str(exc)
+        return members, entries, None
+
+    def _register_layerwise_members(
+        self,
+        members: List[Tuple[str, _PreparedLayerwiseLoad]],
+        producer_id: int,
+        expected_count: int,
+        *,
+        send_remote: bool,
+        explicit_follower: bool,
+        registered: List[Tuple[int, bool]],
+    ) -> None:
+        counter = self.layer_done_counter
+        for offset, (_, member) in enumerate(members):
+            member.producer_id = producer_id
+            if send_remote:
+                self._send_slot_mapping_to_remote(member.task_id, member.slot_mapping)
+            if explicit_follower:
+                counter.register_task_with_explicit_counter_id(member.task_id, producer_id)
+            else:
+                counter.register_task(member.task_id, producer_id)
+            registered.append((member.task_id, False))
+            counter.set_consumer(member.task_id)
+            # Explicit index, not ``registered[-1]``: release builds cythonize
+            # flexkv/**/*.py with wraparound=False, under which negative list
+            # subscripts read/write before ob_item and segfault.
+            registered[len(registered) - 1] = (member.task_id, True)
+            if counter.events[producer_id].pending_transfers() != expected_count + offset:
+                raise RuntimeError(
+                    "FlexKV layerwise signal-count changed during registration"
+                )
+
+    def _rollback_deferred_layerwise_preflight(
+        self,
+        rids: Sequence[str],
+        members: List[Tuple[str, _PreparedLayerwiseLoad]],
+        registered: List[Tuple[int, bool]],
+        producer_id: int,
+        *,
+        generation: int,
+        local_error: Optional[str],
+        selected_new_counter: bool,
+        can_abort_selection: bool,
+        rollback_prev: Optional[int] = None,
+    ) -> None:
+        sync = self._sync_ctx
+        counter = self.layer_done_counter
+        prepared = getattr(self, "_prepared_layerwise_loads", {})
+        cleanup_error = None
+        try:
+            for task_id, transfer_added in reversed(registered):
+                counter.rollback_prepared_transfer(
+                    task_id,
+                    producer_id,
+                    transfer_added=transfer_added,
+                    prev_producer_index=rollback_prev,
+                )
+            if not registered and selected_new_counter and can_abort_selection:
+                counter.abort_unregistered_selection(
+                    producer_id, prev_producer_index=rollback_prev
+                )
+        except Exception as exc:  # noqa: BLE001
+            cleanup_error = str(exc)
+        for rid in dict.fromkeys(rids):
+            if rid in prepared:
+                continue
+            try:
+                self.release_pending(rid)
+            except Exception as exc:  # noqa: BLE001
+                cleanup_error = str(exc)
+        cleanup_ok = int(cleanup_error is None)
+        if sync.needs_sync:
+            cleanup_ok = sync.all_reduce_min(cleanup_ok)
+        if not cleanup_ok:
+            raise RuntimeError(
+                "FlexKV layerwise preflight rollback failed: "
+                f"{cleanup_error or 'remote rank failure'}"
+            )
+        for _, member in members:
+            self._log_cache_op(
+                member.context, "complete", "failed", start_ns=member.start_ns,
+                direction="H2D", transfer_mode="layerwise", stage="preflight",
+                rank=sync.world_rank, generation=generation, producer_id=producer_id,
+                error=local_error or "another rank rejected the pre-launch state",
+            )
+        raise RuntimeError("FlexKV deferred layerwise restore preparation rejected")
+
+    def _launch_layerwise_batch_core(
+        self,
+        members: List[_PreparedLayerwiseLoad],
+        producer_id: int,
+        *,
+        clear_prepared: bool,
+    ) -> None:
+        sync = self._sync_ctx
+        task_ids = [m.task_id for m in members]
+        self.layer_done_counter.coalesce_prepared_batch(task_ids, producer_id)
+        result: Dict[str, Any] = {"error": None, "task_ids": []}
+        # From this point, failure may mean the server accepted the launch.
+        # Retain mappings and refuse reset unless launch was acknowledged.
+        self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
+        if sync.is_sync_leader:
+            try:
+                result["task_ids"] = self.kv_manager.launch(
+                    task_ids=task_ids,
+                    slot_mappings=[m.slot_mapping for m in members],
+                    swa_slot_mappings=[m.swa_slot_mapping for m in members],
+                    as_batch=True, layerwise_transfer=True, counter_id=producer_id,
+                )
+                if len(result["task_ids"]) != 1:
+                    raise RuntimeError("Layerwise merge did not return one batch task")
+                self._launched_load_tids.extend(result["task_ids"])
+                start_ns = min(m.start_ns for m in members)
+                for tid in result["task_ids"]:
+                    self._launched_load_contexts[tid] = replace(
+                        members[0].context, task_id=tid, start_ns=start_ns,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc) or type(exc).__name__
+        if sync.needs_sync:
+            result = sync.scatter(
+                result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
+            )
+        if result["error"]:
+            self._layerwise_batch_launch_error = result["error"]
+            raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
+        self._layerwise_batch_launch_error = None
+        if clear_prepared:
+            getattr(self, "_prepared_layerwise_loads", {}).clear()
+        for m in members:
+            self._log_cache_op(
+                m.context, "launch", "running", direction="H2D",
+                flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
+                slots=int(m.slot_mapping.numel()), producer_id=producer_id,
+                merged_requests=len(members), expected_signal_count=1,
+            )
+
     def prepare_layerwise_loads(
         self, items: Sequence[Tuple[str, torch.Tensor]]
     ) -> None:
@@ -1439,42 +1608,19 @@ class FlexKVConnector:
         producer_id = -1
         selected_new_counter = False
         expected_count = 0
-        members = []
-        entries = []
-        registered = []
-        local_error = None
-        try:
-            if getattr(self, "_layerwise_batch_launch_error", None):
-                raise RuntimeError("Previous layerwise batch has unknown launch status")
-            if len(set(rids)) != len(rids) or any(rid in prepared for rid in rids):
-                raise RuntimeError("Duplicate prepared layerwise load")
-            for rid, slots in items:
-                task_id = self._pending_lookups.get(rid, -1)
-                if task_id < 0:
-                    raise RuntimeError(f"No pending FlexKV lookup for rid={rid}")
-                start_ns = time.perf_counter_ns()
-                slots_cpu = self._to_cpu_int64(slots)
-                swa_slots = self._build_swa_slot_mapping(slots)
-                context = self._pop_context(
-                    "_pending_lookup_contexts", rid, "load", task_id
-                )
-                members.append((rid, _PreparedLayerwiseLoad(
-                    task_id, -1, slots_cpu, swa_slots, context, start_ns,
-                )))
-                entries.append((
-                    rid, task_id, int(slots_cpu.numel()),
-                    self._slot_signature(slots_cpu) if self._cache_layer_split else None,
-                ))
-            if len({member.task_id for _, member in members}) != len(members):
-                raise RuntimeError("Duplicate FlexKV task in layerwise restore")
-            if members and sync.is_sync_leader:
+        registered: List[Tuple[int, bool]] = []
+        members, entries, local_error = self._build_layerwise_members(
+            items, include_swa_in_entry=False, require_empty_prepared=False,
+        )
+        if local_error is None and members and sync.is_sync_leader:
+            try:
                 producer_id = counter.update_producer()
                 selected_new_counter = counter.consumer_index != producer_id
                 expected_count = counter.expected_transfer_count(
                     producer_id, allow_unclaimed_active=selected_new_counter
                 )
-        except Exception as exc:  # noqa: BLE001
-            local_error = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                local_error = str(exc)
 
         manifest = {
             "cmd": CMD_LAYERWISE,
@@ -1504,23 +1650,12 @@ class FlexKVConnector:
                 counter.expected_transfer_count(producer_id) != expected_count
             ):
                 raise RuntimeError("FlexKV layerwise batch boundary differs across ranks")
-            for offset, (_, member) in enumerate(members):
-                member.producer_id = producer_id
-                if sync.should_send_slot_mapping_to_remote:
-                    self._send_slot_mapping_to_remote(
-                        member.task_id, member.slot_mapping
-                    )
-                if sync.is_sync_leader:
-                    counter.register_task(member.task_id, producer_id)
-                else:
-                    counter.register_task_with_explicit_counter_id(
-                        member.task_id, producer_id
-                    )
-                registered.append((member.task_id, False))
-                counter.set_consumer(member.task_id)
-                registered[len(registered) - 1] = (member.task_id, True)
-                if counter.events[producer_id].pending_transfers() != expected_count + offset:
-                    raise RuntimeError("FlexKV layerwise signal-count changed during registration")
+            self._register_layerwise_members(
+                members, producer_id, expected_count,
+                send_remote=sync.should_send_slot_mapping_to_remote,
+                explicit_follower=not sync.is_sync_leader,
+                registered=registered,
+            )
         except Exception as exc:  # noqa: BLE001
             local_error = str(exc)
 
@@ -1529,40 +1664,13 @@ class FlexKVConnector:
         if sync.needs_sync:
             ready = sync.all_reduce_min(ready)
         if not ready:
-            cleanup_error = None
-            try:
-                for task_id, transfer_added in reversed(registered):
-                    counter.rollback_prepared_transfer(
-                        task_id, producer_id, transfer_added=transfer_added
-                    )
-                if not registered and sync.is_sync_leader and selected_new_counter:
-                    counter.abort_unregistered_selection(producer_id)
-            except Exception as exc:  # noqa: BLE001
-                cleanup_error = str(exc)
-            for rid in dict.fromkeys(rids):
-                if rid in prepared:
-                    continue
-                try:
-                    self.release_pending(rid)
-                except Exception as exc:  # noqa: BLE001
-                    cleanup_error = str(exc)
-            cleanup_ok = int(cleanup_error is None)
-            if sync.needs_sync:
-                cleanup_ok = sync.all_reduce_min(cleanup_ok)
-            if not cleanup_ok:
-                raise RuntimeError(
-                    "FlexKV layerwise preflight rollback failed: "
-                    f"{cleanup_error or 'remote rank failure'}"
-                )
-            for _, member in members:
-                self._log_cache_op(
-                    member.context, "complete", "failed", start_ns=member.start_ns,
-                    direction="H2D", transfer_mode="layerwise", stage="preflight",
-                    rank=sync.world_rank, generation=generation,
-                    producer_id=producer_id,
-                    error=local_error or "another rank rejected the pre-launch state",
-                )
-            raise RuntimeError("FlexKV deferred layerwise restore preparation rejected")
+            self._rollback_deferred_layerwise_preflight(
+                rids, members, registered, producer_id,
+                generation=generation,
+                local_error=local_error,
+                selected_new_counter=selected_new_counter,
+                can_abort_selection=sync.is_sync_leader,
+            )
 
         for offset, (rid, member) in enumerate(members):
             del self._pending_lookups[rid]
@@ -1576,12 +1684,7 @@ class FlexKVConnector:
         self._prepared_layerwise_loads = prepared
 
     def flush_layerwise_loads(self, request_ids: List[str]) -> None:
-        """Submit the admitted compute batch through the existing graph merger.
-
-        Preparation retains each request's destinations and runs the existing
-        all-rank preflight, but submits no DMA. The scheduler calls this once
-        after admission and before preparing/executing the forward batch.
-        """
+        """Submit the admitted compute batch through the existing graph merger."""
         prepared = getattr(self, "_prepared_layerwise_loads", {})
         if not prepared:
             return
@@ -1621,49 +1724,9 @@ class FlexKVConnector:
         if self._sync_ctx.needs_sync:
             ready = self._sync_ctx.all_reduce_min(ready)
         if not ready:
-            # Nothing was submitted. Retain prepared records for cancellation
-            # or reset; never let the model consume an incomplete batch.
             raise RuntimeError(local_error or "Another rank rejected the layerwise batch")
 
-        self.layer_done_counter.coalesce_prepared_batch(task_ids, producer_id)
-        result = {"error": None, "task_ids": []}
-        # From this point, failure may mean the server accepted the launch.
-        # Retain mappings and refuse reset unless launch was acknowledged.
-        self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
-        if self._sync_ctx.is_sync_leader:
-            try:
-                result["task_ids"] = self.kv_manager.launch(
-                    task_ids=task_ids,
-                    slot_mappings=[m.slot_mapping for m in members],
-                    swa_slot_mappings=[m.swa_slot_mapping for m in members],
-                    as_batch=True, layerwise_transfer=True, counter_id=producer_id,
-                )
-                if len(result["task_ids"]) != 1:
-                    raise RuntimeError("Layerwise merge did not return one batch task")
-                self._launched_load_tids.extend(result["task_ids"])
-                for tid in result["task_ids"]:
-                    self._launched_load_contexts[tid] = replace(
-                        members[0].context, task_id=tid,
-                        start_ns=min(m.start_ns for m in members),
-                    )
-            except Exception as exc:
-                result["error"] = str(exc)
-        if self._sync_ctx.needs_sync:
-            result = self._sync_ctx.scatter(
-                result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
-            )
-        if result["error"]:
-            self._layerwise_batch_launch_error = result["error"]
-            raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
-        self._layerwise_batch_launch_error = None
-        prepared.clear()
-        for m in members:
-            self._log_cache_op(
-                m.context, "launch", "running", direction="H2D",
-                flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
-                slots=int(m.slot_mapping.numel()), producer_id=producer_id,
-                merged_requests=len(members), expected_signal_count=1,
-            )
+        self._launch_layerwise_batch_core(members, producer_id, clear_prepared=True)
 
     @staticmethod
     def _layerwise_manifest_signature(
@@ -1704,15 +1767,9 @@ class FlexKVConnector:
     ) -> None:
         """Fuse layerwise preflight and batch H2D launch into minimal collectives.
 
-        On node-local PP=1 setups, replaces the manifest scatter + ready vote
-        with a single ``sync_agrees`` digest check over the generation, entries,
-        and locally advanced counter selection, reducing happy-path collectives
-        from 3 to 2 (``sync_agrees`` + ``LAYERWISE_BATCH`` scatter). Cross-node
-        or PP>1 paths retain the explicit manifest scatter + ready vote.
-
-        When ``allow_empty=True``, an empty ``items`` list still participates
-        in preflight sync so a non-empty-vs-empty rank admission mismatch fails
-        fast instead of deadlocking.
+        On node-local PP=1 setups, uses a single ``sync_agrees`` digest check
+        + ``LAYERWISE_BATCH`` scatter (2 collectives). Cross-node or PP>1 paths
+        retain explicit manifest scatter + ready vote.
         """
         if not items and not allow_empty:
             return
@@ -1721,7 +1778,6 @@ class FlexKVConnector:
         )
         sync = self._sync_ctx
         counter = self.layer_done_counter
-        prepared = getattr(self, "_prepared_layerwise_loads", {})
         rids = [rid for rid, _ in items]
         generation = getattr(self, "_layerwise_generation", 0)
         use_fused_agrees = bool(
@@ -1734,61 +1790,34 @@ class FlexKVConnector:
         producer_id = -1
         selected_new_counter = False
         expected_count = 0
-        members: List[Tuple[str, _PreparedLayerwiseLoad]] = []
-        entries = []
         registered: List[Tuple[int, bool]] = []
-        local_error = None
-        try:
-            if getattr(self, "_layerwise_batch_launch_error", None):
-                raise RuntimeError("Previous layerwise batch has unknown launch status")
-            if prepared or len(set(rids)) != len(rids):
-                raise RuntimeError("Duplicate prepared layerwise load")
-            for rid, slots in items:
-                task_id = self._pending_lookups.get(rid, -1)
-                if task_id < 0:
-                    raise RuntimeError(f"No pending FlexKV lookup for rid={rid}")
-                start_ns = time.perf_counter_ns()
-                slots_cpu = self._to_cpu_int64(slots)
-                swa_slots = self._build_swa_slot_mapping(slots)
-                context = self._pop_context(
-                    "_pending_lookup_contexts", rid, "load", task_id
-                )
-                members.append((rid, _PreparedLayerwiseLoad(
-                    task_id, -1, slots_cpu, swa_slots, context, start_ns,
-                )))
-                entries.append((
-                    rid,
-                    task_id,
-                    int(slots_cpu.numel()),
-                    0 if swa_slots is None else int(swa_slots.numel()),
-                    self._slot_signature(slots_cpu) if self._cache_layer_split else None,
-                ))
-            if len({member.task_id for _, member in members}) != len(members):
-                raise RuntimeError("Duplicate FlexKV task in layerwise restore")
-            if members and (sync.is_sync_leader or use_fused_agrees or not sync.needs_sync):
+        members, entries, local_error = self._build_layerwise_members(
+            items, include_swa_in_entry=True, require_empty_prepared=True,
+        )
+        if (
+            local_error is None
+            and members
+            and (sync.is_sync_leader or use_fused_agrees or not sync.needs_sync)
+        ):
+            try:
                 producer_id = counter.update_producer()
                 selected_new_counter = counter.consumer_index != producer_id
                 expected_count = counter.expected_transfer_count(
                     producer_id, allow_unclaimed_active=selected_new_counter
                 )
-        except Exception as exc:  # noqa: BLE001
-            local_error = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                local_error = str(exc)
 
         task_ids = [member.task_id for _, member in members]
         if use_fused_agrees or not sync.needs_sync:
             try:
                 if local_error is not None:
                     raise RuntimeError(local_error)
-                for offset, (_, member) in enumerate(members):
-                    member.producer_id = producer_id
-                    counter.register_task(member.task_id, producer_id)
-                    registered.append((member.task_id, False))
-                    counter.set_consumer(member.task_id)
-                    registered[len(registered) - 1] = (member.task_id, True)
-                    if counter.events[producer_id].pending_transfers() != expected_count + offset:
-                        raise RuntimeError(
-                            "FlexKV layerwise signal-count changed during registration"
-                        )
+                self._register_layerwise_members(
+                    members, producer_id, expected_count,
+                    send_remote=False, explicit_follower=False,
+                    registered=registered,
+                )
                 if members:
                     counter.validate_prepared_batch(task_ids, producer_id)
                     if self._invalidate_layer_split_cache is not None:
@@ -1835,26 +1864,15 @@ class FlexKVConnector:
                 if members and not sync.is_sync_leader and (
                     counter.expected_transfer_count(producer_id) != expected_count
                 ):
-                    raise RuntimeError("FlexKV layerwise batch boundary differs across ranks")
-                for offset, (_, member) in enumerate(members):
-                    member.producer_id = producer_id
-                    if sync.should_send_slot_mapping_to_remote:
-                        self._send_slot_mapping_to_remote(
-                            member.task_id, member.slot_mapping
-                        )
-                    if sync.is_sync_leader:
-                        counter.register_task(member.task_id, producer_id)
-                    else:
-                        counter.register_task_with_explicit_counter_id(
-                            member.task_id, producer_id
-                        )
-                    registered.append((member.task_id, False))
-                    counter.set_consumer(member.task_id)
-                    registered[len(registered) - 1] = (member.task_id, True)
-                    if counter.events[producer_id].pending_transfers() != expected_count + offset:
-                        raise RuntimeError(
-                            "FlexKV layerwise signal-count changed during registration"
-                        )
+                    raise RuntimeError(
+                        "FlexKV layerwise batch boundary differs across ranks"
+                    )
+                self._register_layerwise_members(
+                    members, producer_id, expected_count,
+                    send_remote=sync.should_send_slot_mapping_to_remote,
+                    explicit_follower=not sync.is_sync_leader,
+                    registered=registered,
+                )
                 if members:
                     counter.validate_prepared_batch(task_ids, producer_id)
                     if self._invalidate_layer_split_cache is not None:
@@ -1867,49 +1885,14 @@ class FlexKVConnector:
 
         rollback_prev = prev_producer_index if selected_new_counter else None
         if not ready:
-            cleanup_error = None
-            try:
-                for task_id, transfer_added in reversed(registered):
-                    counter.rollback_prepared_transfer(
-                        task_id,
-                        producer_id,
-                        transfer_added=transfer_added,
-                        prev_producer_index=rollback_prev,
-                    )
-                if (
-                    not registered
-                    and selected_new_counter
-                    and (sync.is_sync_leader or use_fused_agrees or not sync.needs_sync)
-                ):
-                    counter.abort_unregistered_selection(
-                        producer_id, prev_producer_index=rollback_prev
-                    )
-            except Exception as exc:  # noqa: BLE001
-                cleanup_error = str(exc)
-            for rid in dict.fromkeys(rids):
-                if rid in prepared:
-                    continue
-                try:
-                    self.release_pending(rid)
-                except Exception as exc:  # noqa: BLE001
-                    cleanup_error = str(exc)
-            cleanup_ok = int(cleanup_error is None)
-            if sync.needs_sync:
-                cleanup_ok = sync.all_reduce_min(cleanup_ok)
-            if not cleanup_ok:
-                raise RuntimeError(
-                    "FlexKV layerwise preflight rollback failed: "
-                    f"{cleanup_error or 'remote rank failure'}"
-                )
-            for _, member in members:
-                self._log_cache_op(
-                    member.context, "complete", "failed", start_ns=member.start_ns,
-                    direction="H2D", transfer_mode="layerwise", stage="preflight",
-                    rank=sync.world_rank, generation=generation,
-                    producer_id=producer_id,
-                    error=local_error or "another rank rejected the pre-launch state",
-                )
-            raise RuntimeError("FlexKV deferred layerwise restore preparation rejected")
+            self._rollback_deferred_layerwise_preflight(
+                rids, members, registered, producer_id,
+                generation=generation,
+                local_error=local_error,
+                selected_new_counter=selected_new_counter,
+                can_abort_selection=(sync.is_sync_leader or use_fused_agrees or not sync.needs_sync),
+                rollback_prev=rollback_prev,
+            )
 
         for offset, (rid, member) in enumerate(members):
             del self._pending_lookups[rid]
@@ -1923,44 +1906,9 @@ class FlexKVConnector:
         if not members:
             return
 
-        counter.coalesce_prepared_batch(task_ids, producer_id)
-        result: Dict[str, Any] = {"error": None, "task_ids": []}
-        # From this point, failure may mean the server accepted the launch.
-        # Retain mappings and refuse reset unless launch was acknowledged.
-        self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
-        if sync.is_sync_leader:
-            try:
-                result["task_ids"] = self.kv_manager.launch(
-                    task_ids=task_ids,
-                    slot_mappings=[m.slot_mapping for _, m in members],
-                    swa_slot_mappings=[m.swa_slot_mapping for _, m in members],
-                    as_batch=True, layerwise_transfer=True, counter_id=producer_id,
-                )
-                if len(result["task_ids"]) != 1:
-                    raise RuntimeError("Layerwise merge did not return one batch task")
-                self._launched_load_tids.extend(result["task_ids"])
-                for tid in result["task_ids"]:
-                    self._launched_load_contexts[tid] = replace(
-                        members[0][1].context, task_id=tid,
-                        start_ns=min(m.start_ns for _, m in members),
-                    )
-            except Exception as exc:  # noqa: BLE001
-                result["error"] = str(exc) or type(exc).__name__
-        if sync.needs_sync:
-            result = sync.scatter(
-                result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
-            )
-        if result["error"]:
-            self._layerwise_batch_launch_error = result["error"]
-            raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
-        self._layerwise_batch_launch_error = None
-        for _, m in members:
-            self._log_cache_op(
-                m.context, "launch", "running", direction="H2D",
-                flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
-                slots=int(m.slot_mapping.numel()), producer_id=producer_id,
-                merged_requests=len(members), expected_signal_count=1,
-            )
+        self._launch_layerwise_batch_core(
+            [m for _, m in members], producer_id, clear_prepared=False,
+        )
 
     def drain_launched_loads(self, threshold: int = 1) -> None:
         """Periodic non-blocking sweep on long-lived launched tasks so the

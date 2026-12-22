@@ -963,3 +963,23 @@ def test_prepare_and_flush_layerwise_loads_two_collectives_and_rollbacks():
             assert c._sync_ctx.scatter.call_count == 2
             assert c._sync_ctx.all_reduce_min.call_count == 1
 
+
+def test_connector_avoids_negative_list_subscripts_under_wraparound_false():
+    """Guard unified layerwise helpers against Cython wraparound=False list[-1]."""
+    import ast
+    from pathlib import Path
+
+    rel = "flexkv/integration/sglang/connector.py"
+    path = Path(__file__).resolve().parents[1] / rel
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    allowlisted_loads = {"unmapped[-1]"}
+    bad = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Subscript):
+            continue
+        sl = node.slice
+        if isinstance(sl, ast.UnaryOp) and isinstance(sl.op, ast.USub):
+            expr = ast.unparse(node)
+            if isinstance(node.ctx, ast.Store) or expr not in allowlisted_loads:
+                bad.append((node.lineno, expr))
+    assert not bad, f"Unexpected negative subscripts in {rel}: {bad}"
