@@ -841,43 +841,11 @@ class TestPrefetchWindowGating(unittest.TestCase):
         pw.install_prefetch_window(follower, max_blocks=64)
 
         leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
-        tasks_dict = {
-            501: SimpleNamespace(
-                async_probe_pending=False,
-                prefetch_job=None,
-                status=SimpleNamespace(value="completed"),
-                graph=SimpleNamespace(num_ops=0),
-                transfer_failed=False,
-            ),
-            502: SimpleNamespace(
-                async_probe_pending=False,
-                prefetch_job=None,
-                status=SimpleNamespace(value="completed"),
-                graph=SimpleNamespace(num_ops=0),
-                transfer_failed=False,
-            ),
-            503: SimpleNamespace(
-                async_probe_pending=True,
-                prefetch_job=None,
-                status=SimpleNamespace(value="ready"),
-                graph=None,
-                transfer_failed=False,
-            ),
-        }
-        leader.kv_manager.kv_task_engine = SimpleNamespace(tasks=tasks_dict)
         leader.kv_manager.prefetch_async.side_effect = [(501, 0), (502, 0), (503, 0)]
-        leader.kv_manager.try_wait.return_value = {
-            501: SimpleNamespace(
-                status="success",
-                return_mask=np.zeros(256, dtype=np.bool_),
-                l2_hit_tokens=192,
-            ),
-            502: SimpleNamespace(
-                status="success",
-                return_mask=np.zeros(256, dtype=np.bool_),
-                l2_hit_tokens=128,
-            ),
-        }
+        leader.kv_manager.harvest_zero_op_prefetches.side_effect = [
+            {501: 192},
+            {502: 128},
+        ]
 
         tokens = np.arange(256, dtype=np.int64)
 
@@ -918,9 +886,9 @@ class TestPrefetchWindowGating(unittest.TestCase):
         self.assertNotIn("k_b_l2", leader._ongoing_prefetches)
         self.assertEqual(leader._ongoing_prefetches.get("k_b_probe"), 503)
         self.assertEqual(follower._ongoing_prefetches.get("k_b_probe"), 503)
-        # try_wait was ONLY called for 501 and 502, never for 503 (async_probe_pending=True)
-        tried_tids = [call.kwargs["task_ids"] for call in leader.kv_manager.try_wait.call_args_list]
-        self.assertEqual(tried_tids, [[501], [502]])
+        harvest_calls = [call.args[0] for call in leader.kv_manager.harvest_zero_op_prefetches.call_args_list]
+        self.assertEqual(harvest_calls, [[501], [502, 503]])
+        leader.kv_manager.try_wait.assert_not_called()
 
     def test_l1_hit_skip_and_failure_do_not_write_l2_hit_tokens(self):
         leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
@@ -997,6 +965,83 @@ class TestPrefetchWindowGating(unittest.TestCase):
             for rid in ("k_l1_b", "k_err_b"):
                 self.assertNotIn(rid, conn._prefetch_l2_hit_tokens)
                 self.assertNotIn(rid, conn._prefetch_loaded_tokens)
+
+    def test_kvtask_harvest_zero_op_prefetches_works_without_async_probe_attr(self):
+        """harvest_zero_op_prefetches works after shed_heavy_resources and without #8."""
+        from types import SimpleNamespace
+        from flexkv.common.transfer import TransferOpGraph
+        from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+        mgr = object.__new__(KVTaskEngine)
+        mgr.cache_config = SimpleNamespace(tokens_per_block=64)
+        mgr.cache_engine = SimpleNamespace(
+            tokens_per_block=64,
+            abort_task=lambda *a, **kw: None,
+        )
+        mgr.tasks = {}
+        mgr.prefetch_tasks = {}
+        mgr.prefetch_jobs = {}
+        mgr.graph_to_task = {}
+        mgr._terminal_tasks = {}
+        mgr._log_task_terminal = lambda *a, **kw: None
+        mgr.release_graph = lambda *a, **kw: None
+        mgr._notify_task_done = lambda *a, **kw: None
+
+        g_empty = TransferOpGraph.create_empty_graph()
+        cb_a = lambda: None
+        cb_a.prefetch_local_hit_blocks = 3
+        cb_a.cpu_matched_blocks = 3
+        task_a = KVTask(
+            task_id=10,
+            task_type=TaskType.PREFETCH,
+            task_end_op_id=-1,
+            task_end_op_finished=False,
+            status=TaskStatus.READY,
+            token_ids=np.arange(256, dtype=np.int64),
+            slot_mapping=np.zeros(256, dtype=np.int64),
+            token_mask=np.ones(256, dtype=np.int64),
+            graph=g_empty,
+            return_mask=np.zeros(256, dtype=np.bool_),
+            callback=cb_a,
+            op_callback_dict={},
+            prefetch_key="pk-a",
+            prefetch_local_hit_blocks=3,
+        )
+        mgr.tasks[10] = task_a
+        mgr.prefetch_tasks["pk-a"] = 10
+        mgr.graph_to_task[g_empty.graph_id] = 10
+        mgr._process_empty_graph(10)
+        self.assertEqual(task_a.status, TaskStatus.COMPLETED)
+        self.assertIsNone(task_a.graph)
+
+        # Task C: completed prefetch that actually loaded L3 tokens -> must NOT be harvested.
+        loaded_mask = np.zeros(256, dtype=np.bool_)
+        loaded_mask[:128] = True
+        task_c = KVTask(
+            task_id=12,
+            task_type=TaskType.PREFETCH,
+            task_end_op_id=-1,
+            task_end_op_finished=True,
+            status=TaskStatus.COMPLETED,
+            token_ids=np.arange(256, dtype=np.int64),
+            slot_mapping=np.zeros(256, dtype=np.int64),
+            token_mask=np.ones(256, dtype=np.int64),
+            graph=None,
+            return_mask=loaded_mask,
+            callback=None,
+            op_callback_dict={},
+            prefetch_key="pk-c",
+            prefetch_local_hit_blocks=2,
+        )
+        mgr.tasks[12] = task_c
+        mgr.prefetch_tasks["pk-c"] = 12
+
+        harvested = mgr.harvest_zero_op_prefetches([10, 12])
+        self.assertEqual(harvested, {10: 192})
+        self.assertNotIn(10, mgr.tasks)
+        self.assertNotIn("pk-a", mgr.prefetch_tasks)
+        self.assertNotIn(10, mgr._terminal_tasks)
+        self.assertIn(12, mgr.tasks)
 
 
 if __name__ == "__main__":

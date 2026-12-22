@@ -350,6 +350,12 @@ class KVManager:
             )
         return task_id
 
+    def harvest_zero_op_prefetches(self, task_ids: List[int]) -> Dict[int, int]:
+        """Consume synchronously completed zero-loaded prefetch tasks locally."""
+        if self.server_client_mode or not task_ids:
+            return {}
+        return self.kv_task_engine.harvest_zero_op_prefetches(task_ids)
+
     def prefetch_capabilities(self) -> PrefetchCapabilities:
         if self.server_client_mode:
             return self.dp_client.prefetch_control("capabilities")

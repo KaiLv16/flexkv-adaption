@@ -1673,6 +1673,33 @@ class KVTaskEngine(KVTaskManager):
         self._launch_task(task_id)
         return task_id
 
+    @on_runtime
+    def harvest_zero_op_prefetches(self, task_ids: List[int]) -> Dict[int, int]:
+        """Consume synchronously completed zero-loaded prefetch tasks without polling transfers."""
+        harvested: Dict[int, int] = {}
+        tpb = int(getattr(self.cache_engine, "tokens_per_block", 0) or 0)
+        for task_id in task_ids:
+            task = self.tasks.get(task_id)
+            if (
+                task is None
+                or task.task_type != TaskType.PREFETCH
+                or bool(getattr(task, "async_probe_pending", False))
+                or task.prefetch_job is not None
+                or task.status != TaskStatus.COMPLETED
+                or task.transfer_failed
+                or task.cancel_requested
+            ):
+                continue
+            if task.return_mask is not None and bool(np.any(task.return_mask)):
+                continue
+            l2_hit_tokens = max(
+                0, int(getattr(task, "prefetch_local_hit_blocks", 0) or 0) * tpb
+            )
+            task.request_returned = True
+            self._release_task(task_id)
+            harvested[task_id] = l2_hit_tokens
+        return harvested
+
     def merge_to_batch_kvtask(self,
                               batch_id: int,
                               task_ids: List[int],

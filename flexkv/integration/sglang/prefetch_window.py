@@ -529,30 +529,6 @@ class _PrefetchWindowController:
             )
             tid = int(res[0]) if isinstance(res, tuple) else int(res)
             planned = int(res[1]) if isinstance(res, tuple) and len(res) > 1 else 0
-            if tid >= 0 and planned == 0:
-                engine = getattr(c.kv_manager, "kv_task_engine", None)
-                tasks = getattr(engine, "tasks", None) if engine is not None else None
-                task = tasks.get(tid) if isinstance(tasks, dict) else None
-                if (
-                    task is not None
-                    and not getattr(task, "async_probe_pending", False)
-                    and getattr(task, "prefetch_job", None) is None
-                    and getattr(getattr(task, "status", None), "value", None)
-                    == "completed"
-                    and getattr(getattr(task, "graph", None), "num_ops", -1) == 0
-                    and not getattr(task, "transfer_failed", False)
-                ):
-                    try_wait = getattr(c.kv_manager, "try_wait", None)
-                    if callable(try_wait):
-                        done_map = try_wait(task_ids=[tid]) or {}
-                        resp = done_map.get(tid)
-                        if resp is not None and _status_value(resp) == "success":
-                            loaded_tok = _extract_response_loaded_tokens(resp, 0)
-                            if loaded_tok == 0:
-                                l2_hit_tok = max(
-                                    0, int(getattr(resp, "l2_hit_tokens", 0) or 0)
-                                )
-                                return -1, l2_hit_tok, "l2_hit_skip"
             return tid, planned, ""
         except Exception as exc:  # noqa: BLE001
             return -1, 0, str(exc)
@@ -904,6 +880,21 @@ class _PrefetchWindowController:
                         break
         return evicted
 
+    def _harvest_zero_op_prefetches_on_leader(
+        self, task_ids: list[int]
+    ) -> dict[int, int]:
+        if not task_ids:
+            return {}
+        harvest_fn = getattr(
+            self._connector.kv_manager, "harvest_zero_op_prefetches", None
+        )
+        if not callable(harvest_fn):
+            return {}
+        try:
+            return dict(harvest_fn(task_ids) or {})
+        except Exception:  # noqa: BLE001
+            return {}
+
     def _promote_staged_on_leader(
         self,
         *,
@@ -947,6 +938,10 @@ class _PrefetchWindowController:
             if res is _DEFER_BUDGET:
                 break
             tid, planned, err = res
+            if tid >= 0 and planned == 0:
+                harvested = self._harvest_zero_op_prefetches_on_leader([tid])
+                if tid in harvested:
+                    tid, planned, err = -1, int(harvested[tid]), "l2_hit_skip"
             promoted.append((s_rid, tid, planned, err))
             if tid >= 0:
                 sim_extra_blocks += staged.blocks
@@ -1004,6 +999,10 @@ class _PrefetchWindowController:
             )
             if res is not _DEFER_BUDGET:
                 tid, planned, err = res
+                if tid >= 0 and planned == 0:
+                    harvested = self._harvest_zero_op_prefetches_on_leader([tid])
+                    if tid in harvested:
+                        tid, planned, err = -1, int(harvested[tid]), "l2_hit_skip"
                 payload["task_id"] = tid
                 payload["planned_tokens"] = planned
                 payload["error"] = err
@@ -1113,6 +1112,20 @@ class _PrefetchWindowController:
                         sim_staged += 1
                     else:
                         payload["entries"].append((rid, -1, 0, False, ""))
+            zero_op_tids = [
+                entry[1]
+                for entry in payload["entries"]
+                if entry[1] >= 0 and entry[2] == 0 and not entry[3]
+            ]
+            if zero_op_tids:
+                harvested = self._harvest_zero_op_prefetches_on_leader(zero_op_tids)
+                if harvested:
+                    payload["entries"] = [
+                        (entry[0], -1, int(harvested[entry[1]]), False, "l2_hit_skip")
+                        if (not entry[3] and entry[1] in harvested)
+                        else entry
+                        for entry in payload["entries"]
+                    ]
 
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_START)
         pending_by_rid = {entry[1]: entry for entry in pending}
