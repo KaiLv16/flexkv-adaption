@@ -732,6 +732,35 @@ class FlexKVConnector:
     # Public API — lookup / load
     # ------------------------------------------------------------------
 
+    def _stash_pending_lookup(
+        self, rid: Optional[str], fkv_task_id: int, context: Any
+    ) -> None:
+        replaced_task_id = self._pending_lookups.pop(rid, -1)
+        replaced_context = self._pending_lookup_contexts.pop(rid, None)
+        if (
+            replaced_task_id >= 0
+            and replaced_task_id != fkv_task_id
+            and self._sync_ctx.is_sync_leader
+        ):
+            assert self.kv_manager is not None
+            self.kv_manager.cancel([replaced_task_id])
+        if replaced_context is not None:
+            replaced_context.operation = "load"
+            self._log_cache_op(
+                replaced_context,
+                "complete",
+                "cancelled",
+                reason="lookup_replaced",
+                replacement_task_id=fkv_task_id,
+            )
+        self._pending_lookups[rid] = fkv_task_id
+        self._pending_lookup_contexts[rid] = context
+
+    def _align_hit_pages(self, hit_length: int) -> int:
+        if hit_length > 0 and self.page_size > 1:
+            return (hit_length // self.page_size) * self.page_size
+        return hit_length
+
     def lookup_kv(
         self,
         token_ids: Sequence[int],
@@ -809,22 +838,19 @@ class FlexKVConnector:
             lookup_failed = bool(payload.get("failed", False))
 
         # Page-align: FlexKV transfers whole pages.
-        if hit_length > 0 and self.page_size > 1:
-            aligned = (hit_length // self.page_size) * self.page_size
-            if aligned < hit_length:
-                logger.debug(
-                    "[FlexKV] lookup_kv: page-aligning hit %d -> %d (page=%d)",
-                    hit_length,
-                    aligned,
-                    self.page_size,
-                )
-            hit_length = aligned
+        aligned = self._align_hit_pages(hit_length)
+        if aligned < hit_length:
+            logger.debug(
+                "[FlexKV] lookup_kv: page-aligning hit %d -> %d (page=%d)",
+                hit_length,
+                aligned,
+                self.page_size,
+            )
+        hit_length = aligned
 
         context.task_id = fkv_task_id
         lookup_status = (
-            "failed"
-            if lookup_error is not None
-            else ("hit" if hit_length > 0 else "miss")
+            "failed" if lookup_error is not None else ("hit" if hit_length > 0 else "miss")
         )
         self._log_cache_op(
             context,
@@ -836,38 +862,10 @@ class FlexKVConnector:
             error=str(lookup_error) if lookup_error is not None else None,
         )
 
-        # Decide what to do with the held task. Three cases:
-        #   1. hit_length > 0 and rid given → stash for retrieve_kv later.
-        #   2. hit_length > 0 and rid is None → cancel; caller can't use it.
-        #   3. hit_length == 0 → release immediately so token_ids / return_mask
-        #      do not sit in KVTaskEngine._terminal_tasks for 1800 s.
+        # Hold positive hit for retrieve_kv; cancel unstashable or zero-hit tasks immediately
+        # so they never linger in KVTaskEngine._terminal_tasks.
         if hit_length > 0 and rid is not None and fkv_task_id >= 0:
-            # SGLang can call match_prefix more than once for the same request
-            # before init_load_back consumes the held lookup.  Replacing the
-            # rid entry without cancelling the old FlexKV task loses its only
-            # handle while that task still pins its matched CPU radix leaf.
-            # Under remote-hit pressure this leaked one leaf lock per duplicate
-            # lookup until every historical leaf became unevictable.
-            replaced_task_id = self._pending_lookups.pop(rid, -1)
-            replaced_context = self._pending_lookup_contexts.pop(rid, None)
-            if (
-                replaced_task_id >= 0
-                and replaced_task_id != fkv_task_id
-                and self._sync_ctx.is_sync_leader
-            ):
-                assert self.kv_manager is not None
-                self.kv_manager.cancel([replaced_task_id])
-            if replaced_context is not None:
-                replaced_context.operation = "load"
-                self._log_cache_op(
-                    replaced_context,
-                    "complete",
-                    "cancelled",
-                    reason="lookup_replaced",
-                    replacement_task_id=fkv_task_id,
-                )
-            self._pending_lookups[rid] = fkv_task_id
-            self._pending_lookup_contexts[rid] = context
+            self._stash_pending_lookup(rid, fkv_task_id, context)
             # The held GET has pinned its CPU prefix; transfer the result lease.
             self._release_prefetch_result(rid)
         elif fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
@@ -878,9 +876,7 @@ class FlexKVConnector:
             self._release_prefetch_result(rid)
         if lookup_failed:
             return (-1, 0)
-        # Return an exact plain ``tuple``: release builds cythonize this module
-        # with ``annotation_typing=True``, which enforces ``PyTuple_CheckExact``
-        # on ``-> Tuple[int, int]`` and rejects tuple subclasses.
+        # Exact plain ``tuple`` for Cython ``annotation_typing=True``.
         return (fkv_task_id, hit_length)
 
     def lookup_kv_batch(
@@ -917,7 +913,7 @@ class FlexKVConnector:
                         namespace=self._cache_namespace(namespace),
                     )
                     raw_hit = int(matched.sum()) if matched is not None else 0
-                    hit = raw_hit // self.page_size * self.page_size
+                    hit = self._align_hit_pages(raw_hit)
                     if task_id >= 0 and hit == 0:
                         # Zero-hit lookups are never stashed in _pending_lookups;
                         # release immediately so token_ids / return_mask do not
@@ -958,10 +954,7 @@ class FlexKVConnector:
                 error=error,
             )
             if hit > 0:
-                if self._pending_lookups.get(rid, task_id) != task_id:
-                    self.release_pending(rid)
-                self._pending_lookups[rid] = task_id
-                self._pending_lookup_contexts[rid] = context
+                self._stash_pending_lookup(rid, task_id, context)
             self._release_prefetch_result(rid)
             if error:
                 task_id, hit = -1, 0
