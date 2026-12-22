@@ -279,7 +279,6 @@ def test_store_kv_batch_with_result_single_fence_and_single_scatter():
     conn.page_size = 4
     conn._cache_layer_split = True
     conn._slot_signature = lambda s: b"sig"
-    conn._store_profile_scope = lambda _name: nullcontext()
     conn._inflight_stores = {}
     conn._inflight_store_contexts = {}
     conn._to_cpu_int64 = lambda t: t.numpy()
@@ -416,7 +415,6 @@ def test_store_kv_batch_mixed_reads_gpu_and_host_only_launches_cleanly():
             should_send_slot_mapping_to_remote=False,
         )
         conn.kv_manager = mgr
-        conn._store_profile_scope = lambda _name: nullcontext()
         conn._cache_namespace = lambda ns: ns
         conn._new_op_context = lambda *a, **kw: SimpleNamespace(task_id=-1)
         conn._log_cache_op = lambda *a, **kw: None
@@ -472,7 +470,6 @@ def test_store_follower_skips_token_ids_numpy_materialization():
     conn._inflight_stores = {}
     conn._inflight_store_contexts = {}
     conn.kv_manager = None
-    conn._store_profile_scope = lambda _name: nullcontext()
     conn._cache_namespace = lambda ns: ns
     conn._new_op_context = lambda *a, **kw: SimpleNamespace(task_id=-1)
     conn._log_cache_op = lambda *a, **kw: None

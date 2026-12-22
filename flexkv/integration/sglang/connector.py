@@ -35,7 +35,7 @@ import signal
 import socket
 import struct
 import time
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -520,9 +520,6 @@ class FlexKVConnector:
         self.enable_layerwise = bool(
             int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0"))
         )
-        self._profile_store_stages = os.getenv(
-            "FLEXKV_PROFILE_STORE_STAGES", "0"
-        ).strip().lower() in {"1", "true", "yes", "on"}
         self._layerwise_socket = build_layerwise_eventfd_socket_path(
             dp_client_id=self.rank_info.dp_client_id,
             pp_rank=self.rank_info.pp_rank,
@@ -1856,6 +1853,24 @@ class FlexKVConnector:
                     pass
             self._sync_ctx.barrier()
 
+    @staticmethod
+    def _unpack_store_item(entry: Any):
+        if isinstance(entry, dict):
+            return (
+                entry["rid"],
+                entry["token_ids"],
+                entry["kv_indices"],
+                entry.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
+                entry.get("namespace", None),
+            )
+        return (
+            entry[0],
+            entry[1],
+            entry[2],
+            entry[3] if len(entry) > 3 else _SGLANG_REQ_ID_UNSET,
+            entry[4] if len(entry) > 4 else None,
+        )
+
     def store_kv_with_result(
         self,
         rid: str,
@@ -1864,243 +1879,11 @@ class FlexKVConnector:
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
     ) -> FlexKVStoreResult:
-        """Schedule a write back from GPU into FlexKV.
-
-        The sync leader runs ``put_match`` and ``launch``. Its result is
-        fanned out to every PP/CP/TP rank so every rank retains ownership
-        of the source GPU slots until the store completes. A remote PP
-        stage leader also forwards its local slot mapping.
-
-        The planner pins Host sources. For GPU readers, the caller must keep
-        source slots pinned until completion or reset. An uncertain submission
-        also retains the caller's slots until the backend is drained.
-        """
-        context = self._new_op_context("store", rid, sglang_req_id)
-        need_token_ids_np = bool(
-            self._sync_ctx.is_sync_leader and self.kv_manager is not None
-        )
-        if need_token_ids_np:
-            with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
-                token_ids_np = np.asarray(token_ids, dtype=np.int64)
-            n = len(token_ids_np)
-        else:
-            token_ids_np = None
-            n = len(token_ids)
-        slot_count = len(kv_indices)
-        aligned_len = n - n % self.page_size
-        if self._cache_layer_split:
-            # Every CP rank votes, including ranks with a short or invalid
-            # input. Only the whole-page prefix is eligible for DMA.
-            signature = None
-            if n == slot_count:
-                aligned_slots = kv_indices if aligned_len == n else kv_indices[:aligned_len]
-                signature = self._slot_signature(aligned_slots)
-            if not self._sync_ctx.cp_agrees(signature):
-                self._log_cache_op(
-                    context, "complete", "failed", direction="D2H",
-                    stage="preflight", error="Invalid or different D2H slots across cache layer split ranks",
-                )
-                return FlexKVStoreResult()
-        elif n != slot_count:
-            raise ValueError(
-                f"store_kv: token_ids has {n} entries but kv_indices "
-                f"has {slot_count} entries"
-            )
-
-        # Page-align inputs *before* put_match so the FlexKV allocator
-        # only reserves slots that line up with the slot_mapping we send.
-        if self.page_size > 1 or self._cache_layer_split:
-            if aligned_len == 0:
-                self._log_cache_op(
-                    context,
-                    "complete",
-                    "skipped",
-                    direction="D2H",
-                    reason="partial_block",
-                    tokens=0,
-                )
-                return FlexKVStoreResult()
-            if aligned_len < n:
-                if token_ids_np is not None:
-                    token_ids_np = token_ids_np[:aligned_len]
-                kv_indices = kv_indices[:aligned_len]
-                n = aligned_len
-
-        self._fence_gdr_d2h_producers(cp_already_synced=bool(self._cache_layer_split))
-
-        store_start = {
-            "rid": rid,
-            "task_id": -1,
-            "active": False,
-            "already_cached": False,
-            "reads_gpu": False,
-            "slot_count": n,
-            "unmatched_count": 0,
-            "unmatched_mask": [],
-            "error": "",
-        }
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
-            match_error: Optional[Exception] = None
-            try:
-                with self._store_profile_scope("flexkv.connector.store.put_match"):
-                    res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None,
-                        namespace=self._cache_namespace(namespace), return_disposition=True,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                match_error = exc
-                res = None
-            if res is None:
-                self._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    direction="D2H",
-                    stage="put_match",
-                    reason="no_response" if match_error is None else None,
-                    error=str(match_error) if match_error is not None else None,
-                )
-            else:
-                fkv_task_id, unmatched_mask, disposition = res
-                reads_gpu = disposition == PutMatchDisposition.READS_GPU
-                # TP/CP followers only need the task id to retain their local
-                # radix-node ownership.  Broadcasting one Python bool per
-                # prompt token made the common TP-only write-through path
-                # serialize/deserialise tens of thousands of objects per
-                # request.  Only cross-node PP receivers need the mask to
-                # construct their stage-local slot mapping.
-                needs_remote_mask = bool(
-                    reads_gpu and getattr(self._sync_ctx, "is_cross_node_pp", False)
-                )
-                unmatched_count = int(np.count_nonzero(unmatched_mask))
-                mask_list = (
-                    unmatched_mask.tolist()
-                    if needs_remote_mask and hasattr(unmatched_mask, "tolist")
-                    else list(unmatched_mask)
-                    if needs_remote_mask
-                    else []
-                )
-                store_start.update(
-                    task_id=int(fkv_task_id),
-                    already_cached=disposition == PutMatchDisposition.ALREADY_CACHED,
-                    reads_gpu=reads_gpu,
-                    unmatched_count=unmatched_count,
-                    unmatched_mask=mask_list,
-                )
-                context.task_id = int(fkv_task_id)
-                if disposition in (PutMatchDisposition.READS_GPU, PutMatchDisposition.HOST_ONLY):
-                    launch_attempted = False
-                    direction = "D2H" if reads_gpu else "Host"
-                    try:
-                        if reads_gpu:
-                            with self._store_profile_scope("flexkv.connector.store.filter_slot_mapping"):
-                                filtered = kv_indices[unmatched_mask]
-                            with self._store_profile_scope("flexkv.connector.store.slot_mapping_to_cpu"):
-                                slot_mapping_cpu = self._to_cpu_int64(filtered)
-                                swa_slot_mapping = self._build_swa_slot_mapping(
-                                    filtered if unmatched_count else kv_indices
-                                )
-                            if unmatched_count == 0 and swa_slot_mapping is None:
-                                raise RuntimeError("SWA-only PUT requires a GPU slot mapping")
-                        else:
-                            slot_mapping_cpu = np.empty(0, dtype=np.int64)
-                            swa_slot_mapping = None
-                        with self._store_profile_scope("flexkv.connector.store.kvmanager_launch"):
-                            # Keep the plan tracked if launch or its acknowledgement fails.
-                            self._inflight_stores[rid] = fkv_task_id
-                            self._inflight_store_contexts[rid] = context
-                            launch_attempted = True
-                            self.kv_manager.launch(
-                                task_ids=[fkv_task_id],
-                                slot_mappings=[slot_mapping_cpu],
-                                swa_slot_mappings=[swa_slot_mapping],
-                                as_batch=False,
-                                layerwise_transfer=False,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        store_start["error"] = str(exc) or type(exc).__name__
-                        if not launch_attempted:
-                            try:
-                                self.kv_manager.cancel([fkv_task_id])
-                            except Exception:
-                                self._inflight_stores[rid] = fkv_task_id
-                                self._inflight_store_contexts[rid] = context
-                                logger.exception("FlexKV failed to cancel an unlaunched PUT")
-                            else:
-                                self._inflight_stores.pop(rid, None)
-                                self._inflight_store_contexts.pop(rid, None)
-                        self._log_cache_op(
-                            context, "complete", "failed", direction=direction,
-                            transfer_mode="no-layerwise", stage="launch", error=str(exc),
-                        )
-                    else:
-                        store_start["active"] = True
-                        self._log_cache_op(
-                            context, "launch", "running", direction=direction,
-                            transfer_mode="no-layerwise", tokens=unmatched_count,
-                            slots=len(slot_mapping_cpu),
-                            swa_slots=0 if swa_slot_mapping is None else int(swa_slot_mapping.numel()),
-                        )
-                else:
-                    self._log_cache_op(
-                        context, "complete", "skipped", direction="D2H",
-                        reason=disposition.value, tokens=0,
-                    )
-
-        try:
-            if self._sync_ctx.needs_sync:
-                with self._store_profile_scope("flexkv.connector.store.scatter_start"):
-                    store_start = self._sync_ctx.scatter(
-                        store_start,
-                        channel=FlexKVScatterChannel.STORE_START,
-                    )
-            if store_start.get("rid") != rid:
-                raise RuntimeError(
-                    "[FlexKV] store-start rid mismatch: "
-                    f"local={rid!r}, leader={store_start.get('rid')!r}"
-                )
-            if store_start.get("error"):
-                raise RuntimeError(
-                    f"[FlexKV] store launch failed: {store_start['error']}"
-                )
-            if not store_start.get("active"):
-                return FlexKVStoreResult(already_cached=bool(store_start.get("already_cached")))
-
-            fkv_task_id = int(store_start["task_id"])
-            reads_gpu = bool(store_start.get("reads_gpu", True))
-            slot_count = int(store_start.get("slot_count", -1))
-            mask_list = store_start.get("unmatched_mask", [])
-            if fkv_task_id < 0 or slot_count != len(kv_indices):
-                raise RuntimeError(
-                    "[FlexKV] invalid store-start payload: "
-                    f"task_id={fkv_task_id}, slot_count={slot_count}, "
-                    f"slot_len={len(kv_indices)}"
-                )
-            context.task_id = fkv_task_id
-            self._inflight_stores[rid] = fkv_task_id
-            self._inflight_store_contexts[rid] = context
-            # Cross-node PP needs the local stage's slots, or an empty
-            # rendezvous message when the graph never reads the GPU.
-            if self._sync_ctx.should_send_slot_mapping_to_remote:
-                if reads_gpu:
-                    if len(mask_list) != len(kv_indices):
-                        raise RuntimeError(
-                            "[FlexKV] invalid cross-node store mask: "
-                            f"mask_len={len(mask_list)}, slot_len={len(kv_indices)}"
-                        )
-                    unmatched_mask = torch.as_tensor(
-                        mask_list, dtype=torch.bool, device=kv_indices.device
-                    )
-                    slot_mapping_cpu = self._to_cpu_int64(kv_indices[unmatched_mask])
-                else:
-                    slot_mapping_cpu = torch.empty(0, dtype=torch.int64)
-                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
-        except Exception as exc:
-            # Only the leader can rule out a launch after a failed notification.
-            if not self._sync_ctx.is_sync_leader or rid in self._inflight_stores:
-                raise StoreSubmissionUncertainError(str(exc)) from exc
-            raise
-        return FlexKVStoreResult(task_id=fkv_task_id, reads_gpu=reads_gpu)
+        """Schedule a write back from GPU into FlexKV."""
+        return self._store_kv_batch_impl(
+            [(rid, token_ids, kv_indices, sglang_req_id, namespace)],
+            as_batch=False,
+        )[0]
 
     def store_kv_batch_with_result(
         self,
@@ -2118,34 +1901,26 @@ class FlexKVConnector:
         optional trailing ``sglang_req_id`` and ``namespace`` elements, or a
         dict with matching keys.
         """
-        def _unpack_item(entry: Any):
-            if isinstance(entry, dict):
-                return (
-                    entry["rid"],
-                    entry["token_ids"],
-                    entry["kv_indices"],
-                    entry.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
-                    entry.get("namespace", None),
-                )
-            return (
-                entry[0],
-                entry[1],
-                entry[2],
-                entry[3] if len(entry) > 3 else _SGLANG_REQ_ID_UNSET,
-                entry[4] if len(entry) > 4 else None,
-            )
-
         if not items:
             return []
         if len(items) == 1:
-            rid, token_ids, kv_indices, sglang_req_id, namespace = _unpack_item(items[0])
+            rid, token_ids, kv_indices, sglang_req_id, namespace = (
+                self._unpack_store_item(items[0])
+            )
             return [
                 self.store_kv_with_result(
                     rid, token_ids, kv_indices,
                     sglang_req_id=sglang_req_id, namespace=namespace,
                 )
             ]
+        return self._store_kv_batch_impl(items, as_batch=True)
 
+    def _store_kv_batch_impl(
+        self,
+        items: Sequence[Tuple[Any, ...]],
+        *,
+        as_batch: bool,
+    ) -> List[FlexKVStoreResult]:
         parsed: List[Dict[str, Any]] = []
         need_token_ids_np = bool(
             self._sync_ctx.is_sync_leader and self.kv_manager is not None
@@ -2153,11 +1928,10 @@ class FlexKVConnector:
         sig_entries: List[Tuple[int, Optional[torch.Tensor]]] = []
         all_valid = True
         for entry in items:
-            rid, token_ids, kv_indices, sglang_req_id, namespace = _unpack_item(entry)
+            rid, token_ids, kv_indices, sglang_req_id, namespace = self._unpack_store_item(entry)
             context = self._new_op_context("store", rid, sglang_req_id)
             if need_token_ids_np:
-                with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
-                    token_ids_np = np.asarray(token_ids, dtype=np.int64)
+                token_ids_np = np.asarray(token_ids, dtype=np.int64)
                 n = len(token_ids_np)
             else:
                 token_ids_np = None
@@ -2190,8 +1964,18 @@ class FlexKVConnector:
             })
 
         if self._cache_layer_split:
-            batch_sig = self._batch_slot_signature(sig_entries) if all_valid else None
-            if not self._sync_ctx.cp_agrees(batch_sig):
+            if not all_valid:
+                sig = None
+            elif as_batch:
+                sig = self._batch_slot_signature(sig_entries)
+            else:
+                aligned_len, aligned_slots = sig_entries[0]
+                sig = (
+                    self._slot_signature(aligned_slots)
+                    if aligned_slots is not None
+                    else self._slot_signature(parsed[0]["kv_indices"][:aligned_len])
+                )
+            if not self._sync_ctx.cp_agrees(sig):
                 for item in parsed:
                     self._log_cache_op(
                         item["context"], "complete", "failed", direction="D2H",
@@ -2221,7 +2005,7 @@ class FlexKVConnector:
         if not eligible_indices:
             return [FlexKVStoreResult() for _ in parsed]
 
-        # Single GDR producer fence across the entire batch; skips redundant CP
+        # Single GDR producer fence across the request/batch; skips redundant CP
         # barrier when cp_agrees() already synchronized attn_cp_cpu_group.
         self._fence_gdr_d2h_producers(cp_already_synced=bool(self._cache_layer_split))
 
@@ -2255,14 +2039,13 @@ class FlexKVConnector:
                     self._inflight_stores[cand["rid"]] = cand["task_id"]
                     self._inflight_store_contexts[cand["rid"]] = cand["context"]
                 try:
-                    with self._store_profile_scope("flexkv.connector.store.kvmanager_launch"):
-                        self.kv_manager.launch(
-                            task_ids=[cand["task_id"] for cand in launch_candidates],
-                            slot_mappings=[cand["slot_mapping_cpu"] for cand in launch_candidates],
-                            swa_slot_mappings=[cand["swa_slot_mapping"] for cand in launch_candidates],
-                            as_batch=False,
-                            layerwise_transfer=False,
-                        )
+                    self.kv_manager.launch(
+                        task_ids=[cand["task_id"] for cand in launch_candidates],
+                        slot_mappings=[cand["slot_mapping_cpu"] for cand in launch_candidates],
+                        swa_slot_mappings=[cand["swa_slot_mapping"] for cand in launch_candidates],
+                        as_batch=False,
+                        layerwise_transfer=False,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     err_text = str(exc) or type(exc).__name__
                     for cand in launch_candidates:
@@ -2298,13 +2081,12 @@ class FlexKVConnector:
                 store_start = store_starts[pos]
                 match_error: Optional[Exception] = None
                 try:
-                    with self._store_profile_scope("flexkv.connector.store.put_match"):
-                        res = self.kv_manager.put_match(
-                            token_ids=item["token_ids_np"],
-                            token_mask=None,
-                            namespace=self._cache_namespace(item["namespace"]),
-                            return_disposition=True,
-                        )
+                    res = self.kv_manager.put_match(
+                        token_ids=item["token_ids_np"],
+                        token_mask=None,
+                        namespace=self._cache_namespace(item["namespace"]),
+                        return_disposition=True,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     match_error = exc
                     res = None
@@ -2342,22 +2124,24 @@ class FlexKVConnector:
                     direction = "D2H" if reads_gpu else "Host"
                     try:
                         if reads_gpu:
-                            with self._store_profile_scope("flexkv.connector.store.filter_slot_mapping"):
-                                if callable(filter_fn):
-                                    filtered, unmatched_count = filter_fn(
-                                        kv_indices, unmatched_mask
-                                    )
-                                else:
-                                    filtered = kv_indices[unmatched_mask]
-                            with self._store_profile_scope("flexkv.connector.store.slot_mapping_to_cpu"):
-                                slot_mapping_cpu = self._to_cpu_int64(filtered)
-                                swa_slot_mapping = self._build_swa_slot_mapping(
-                                    filtered if unmatched_count else kv_indices
+                            if callable(filter_fn):
+                                filtered, unmatched_count = filter_fn(
+                                    kv_indices, unmatched_mask
                                 )
+                            else:
+                                filtered = kv_indices[unmatched_mask]
+                            slot_mapping_cpu = self._to_cpu_int64(filtered)
+                            swa_slot_mapping = self._build_swa_slot_mapping(
+                                filtered if unmatched_count else kv_indices
+                            )
                             if unmatched_count == 0 and swa_slot_mapping is None:
                                 raise RuntimeError("SWA-only PUT requires a GPU slot mapping")
                         else:
-                            slot_mapping_cpu = torch.empty(0, dtype=torch.int64)
+                            slot_mapping_cpu = (
+                                np.empty(0, dtype=np.int64)
+                                if not as_batch
+                                else torch.empty(0, dtype=torch.int64)
+                            )
                             swa_slot_mapping = None
                     except Exception as exc:  # noqa: BLE001
                         store_start["error"] = str(exc) or type(exc).__name__
@@ -2398,16 +2182,24 @@ class FlexKVConnector:
 
         results: List[Optional[FlexKVStoreResult]] = [FlexKVStoreResult() for _ in parsed]
         try:
-            payload: Dict[str, Any] = {"items": store_starts}
-            if self._sync_ctx.needs_sync:
-                with self._store_profile_scope("flexkv.connector.store.scatter_start"):
+            if as_batch:
+                payload: Dict[str, Any] = {"items": store_starts}
+                if self._sync_ctx.needs_sync:
                     payload = self._sync_ctx.scatter(
                         payload,
                         channel=FlexKVScatterChannel.STORE_START,
                     )
-            recv_starts = payload.get("items") if isinstance(payload, dict) else None
-            if not isinstance(recv_starts, list) or len(recv_starts) != len(eligible_indices):
-                raise RuntimeError("[FlexKV] invalid batched store-start payload")
+                recv_starts = payload.get("items") if isinstance(payload, dict) else None
+                if not isinstance(recv_starts, list) or len(recv_starts) != len(eligible_indices):
+                    raise RuntimeError("[FlexKV] invalid batched store-start payload")
+            else:
+                single_start = store_starts[0]
+                if self._sync_ctx.needs_sync:
+                    single_start = self._sync_ctx.scatter(
+                        single_start,
+                        channel=FlexKVScatterChannel.STORE_START,
+                    )
+                recv_starts = [single_start]
             for pos, idx in enumerate(eligible_indices):
                 item = parsed[idx]
                 rid = item["rid"]
@@ -3985,11 +3777,6 @@ class FlexKVConnector:
         if tensor.is_cuda:
             tensor = tensor.cpu()
         return tensor.to(torch.int64)
-
-    def _store_profile_scope(self, name: str):
-        if not getattr(self, "_profile_store_stages", False):
-            return nullcontext()
-        return torch.profiler.record_function(name)
 
     def _wait_kv_manager_ready(self, poll_interval: float = 10.0) -> None:
         assert self.kv_manager is not None

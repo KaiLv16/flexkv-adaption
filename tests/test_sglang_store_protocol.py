@@ -88,7 +88,6 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
     connector._swa_kv_pool = None
-    connector._profile_store_stages = False
     connector.kv_manager = MagicMock()
     connector.kv_manager.put_match.return_value = (
         17,
@@ -645,7 +644,6 @@ def _make_batch_leader_connector(page_size: int = 64):
     connector._sync_ctx.scatter.side_effect = lambda value, **_: value
     connector._swa_kv_pool = None
     connector._cache_namespace = lambda ns: ns
-    connector._store_profile_scope = lambda _name: nullcontext()
     connector._slot_signature = lambda slots: slots.cpu().numpy().tobytes()
     connector._to_cpu_int64 = lambda t: t.cpu().to(torch.int64)
     connector._build_swa_slot_mapping = lambda _t: None
