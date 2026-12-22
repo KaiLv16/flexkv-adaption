@@ -664,10 +664,107 @@ class _PrefetchWindowController:
                 staged.context, "complete", "timeout", reason="staged_wait_timeout"
             )
 
+    def _record_prefetch_skip_or_failure(
+        self, rid: str, count: int, context, planned_tokens: int, err: str
+    ) -> None:
+        c = self._connector
+        if err == "l2_hit_skip":
+            c._prefetch_loaded_tokens[rid] = 0
+            if hasattr(c, "_prefetch_l2_hit_tokens"):
+                c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
+        else:
+            c._prefetch_loaded_tokens.pop(rid, None)
+            if hasattr(c, "_prefetch_l2_hit_tokens"):
+                c._prefetch_l2_hit_tokens.pop(rid, None)
+        if not c._sync_ctx.is_sync_leader:
+            return
+        if err == "l1_hit_skip":
+            c._log_cache_op(context, "complete", "skipped", reason="l1_hit")
+        elif err == "l2_hit_skip":
+            c._log_cache_op(
+                context, "complete", "skipped", tokens=int(count), reason="l2_hit"
+            )
+        else:
+            c._log_cache_op(
+                context,
+                "complete",
+                "failed",
+                reason="task_not_created" if not err else None,
+                error=err or None,
+            )
+
+    def _commit_prefetch_start_outcome(
+        self,
+        rid: str,
+        token_ids,
+        req_key: str,
+        namespace,
+        count: int,
+        blocks: int,
+        context,
+        task_id: int,
+        planned_tokens: int,
+        staged: bool,
+        err: str,
+    ) -> int:
+        tid = int(task_id)
+        if staged and tid >= 0:
+            self._commit_staged(
+                rid, token_ids, req_key, namespace, count, blocks, context, tid
+            )
+        elif tid >= 0:
+            self._commit_ongoing(
+                rid, tid, planned_tokens, count, blocks, req_key, context
+            )
+        else:
+            self._record_prefetch_skip_or_failure(rid, count, context, planned_tokens, err)
+        return tid
+
+    def _apply_window_transitions(self, payload: dict, now_apply: float) -> None:
+        for entry in payload.get("completed", ()):
+            rid, status, loaded, backend_terminal = entry[:4]
+            l2_hit = int(entry[4]) if len(entry) > 4 else 0
+            self._apply_ongoing_completion(
+                rid, status, int(loaded), bool(backend_terminal),
+                now_apply, l2_hit_tokens=l2_hit,
+            )
+        for s_rid in payload.get("timed_out_staged", ()):
+            self._apply_staged_timeout(s_rid)
+        self._release_evicted_unconsumed(payload.get("evicted_unconsumed", ()))
+        for promo in payload.get("promoted", ()):
+            self._apply_promoted_entry(*promo)
+
+    def _collect_window_transitions_on_leader(
+        self,
+        now: float,
+        *,
+        backend_terminal_tids: AbstractSet[int] = frozenset(),
+        new_unconsumed_blocks: int = 0,
+        max_promotions: Optional[int] = None,
+    ) -> dict[str, list]:
+        timed_out = self._collect_timed_out_staged_on_leader(now)
+        evicted = self._collect_evictions_on_leader(
+            now,
+            backend_terminal_tids=backend_terminal_tids,
+            new_unconsumed_blocks=new_unconsumed_blocks,
+            skip_staged_rids=set(timed_out),
+        )
+        promoted = self._promote_staged_on_leader(
+            backend_terminal_tids=backend_terminal_tids,
+            new_unconsumed_blocks=new_unconsumed_blocks,
+            evicted_unconsumed_rids=set(evicted),
+            skip_rids=set(timed_out),
+            max_promotions=max_promotions,
+        )
+        return {
+            "timed_out_staged": timed_out,
+            "evicted_unconsumed": evicted,
+            "promoted": promoted,
+        }
+
     def _apply_promoted_entry(
         self, s_rid: str, task_id: int, planned_tokens: int, err: str
     ) -> None:
-        c = self._connector
         staged = self._staged.pop(s_rid, None)
         if staged is None:
             return
@@ -675,41 +772,13 @@ class _PrefetchWindowController:
         if tid >= 0:
             staged.context.start_ns = time.perf_counter_ns()
             self._commit_ongoing(
-                s_rid,
-                tid,
-                planned_tokens,
-                staged.count,
-                staged.blocks,
-                staged.req_key,
-                staged.context,
+                s_rid, tid, planned_tokens, staged.count, staged.blocks,
+                staged.req_key, staged.context,
             )
         else:
-            c._prefetch_loaded_tokens[s_rid] = 0
-            if hasattr(c, "_prefetch_l2_hit_tokens"):
-                c._prefetch_l2_hit_tokens[s_rid] = (
-                    int(planned_tokens) if err == "l2_hit_skip" else 0
-                )
-            if c._sync_ctx.is_sync_leader:
-                if err == "l1_hit_skip":
-                    c._log_cache_op(
-                        staged.context, "complete", "skipped", reason="l1_hit"
-                    )
-                elif err == "l2_hit_skip":
-                    c._log_cache_op(
-                        staged.context,
-                        "complete",
-                        "skipped",
-                        tokens=staged.count,
-                        reason="l2_hit",
-                    )
-                else:
-                    c._log_cache_op(
-                        staged.context,
-                        "complete",
-                        "failed",
-                        reason="task_not_created" if not err else None,
-                        error=err or None,
-                    )
+            self._record_prefetch_skip_or_failure(
+                s_rid, staged.count, staged.context, planned_tokens, err
+            )
 
     def _release_evicted_unconsumed(self, evicted_rids) -> None:
         if not evicted_rids:
@@ -946,46 +1015,19 @@ class _PrefetchWindowController:
         payload = self._scatter(
             payload, self._scatter_channels.PREFETCH_START, _exchange=_exchange
         )
-        task_id = int(payload["task_id"])
-        planned_tokens = int(payload.get("planned_tokens", 0))
-        err = payload.get("error", "")
-
-        if payload.get("staged") and task_id >= 0:
-            self._commit_staged(
-                rid, token_ids, req_key, namespace, count, blocks, context, task_id
-            )
-            return task_id
-
-        if task_id >= 0:
-            self._commit_ongoing(
-                rid, task_id, planned_tokens, count, blocks, req_key, context
-            )
-        elif err == "l2_hit_skip":
-            c._prefetch_loaded_tokens[rid] = 0
-            if hasattr(c, "_prefetch_l2_hit_tokens"):
-                c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
-            if c._sync_ctx.is_sync_leader:
-                c._log_cache_op(
-                    context,
-                    "complete",
-                    "skipped",
-                    tokens=int(count),
-                    reason="l2_hit",
-                )
-        elif c._sync_ctx.is_sync_leader:
-            if err == "l1_hit_skip":
-                c._log_cache_op(
-                    context, "complete", "skipped", reason="l1_hit"
-                )
-            else:
-                c._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    reason="task_not_created" if not err else None,
-                    error=err or None,
-                )
-        return task_id
+        return self._commit_prefetch_start_outcome(
+            rid,
+            token_ids,
+            req_key,
+            namespace,
+            count,
+            blocks,
+            context,
+            int(payload["task_id"]),
+            int(payload.get("planned_tokens", 0)),
+            bool(payload.get("staged")),
+            payload.get("error", ""),
+        )
 
     def prefetch_batch_async(self, items):
         c = self._connector
@@ -1078,41 +1120,10 @@ class _PrefetchWindowController:
             idx, _r, token_ids, req_key, namespace, count, blocks, context = (
                 pending_by_rid[rid]
             )
-            tid = int(task_id)
-            results[idx] = tid
-            if staged and tid >= 0:
-                self._commit_staged(
-                    rid, token_ids, req_key, namespace, count, blocks, context, tid
-                )
-            elif tid >= 0:
-                self._commit_ongoing(
-                    rid, tid, planned_tokens, count, blocks, req_key, context
-                )
-            elif err == "l2_hit_skip":
-                c._prefetch_loaded_tokens[rid] = 0
-                if hasattr(c, "_prefetch_l2_hit_tokens"):
-                    c._prefetch_l2_hit_tokens[rid] = int(planned_tokens)
-                if c._sync_ctx.is_sync_leader:
-                    c._log_cache_op(
-                        context,
-                        "complete",
-                        "skipped",
-                        tokens=int(count),
-                        reason="l2_hit",
-                    )
-            elif c._sync_ctx.is_sync_leader:
-                if err == "l1_hit_skip":
-                    c._log_cache_op(
-                        context, "complete", "skipped", reason="l1_hit"
-                    )
-                else:
-                    c._log_cache_op(
-                        context,
-                        "complete",
-                        "failed",
-                        reason="task_not_created" if not err else None,
-                        error=err or None,
-                    )
+            results[idx] = self._commit_prefetch_start_outcome(
+                rid, token_ids, req_key, namespace, count, blocks, context,
+                int(task_id), int(planned_tokens), bool(staged), err,
+            )
         return results
 
     def check_prefetch_progress(
@@ -1182,18 +1193,9 @@ class _PrefetchWindowController:
                 "promoted": [],
             }
             if c._sync_ctx.is_sync_leader and c.kv_manager is not None:
-                now = time.monotonic()
                 self._reap_background_tasks_on_leader()
-                timed_out = self._collect_timed_out_staged_on_leader(now)
-                payload["timed_out_staged"] = timed_out
-                evicted = self._collect_evictions_on_leader(
-                    now, skip_staged_rids=set(timed_out)
-                )
-                payload["evicted_unconsumed"] = evicted
-                payload["promoted"] = self._promote_staged_on_leader(
-                    evicted_unconsumed_rids=set(evicted),
-                    skip_rids=set(timed_out),
-                    max_promotions=1,
+                payload = self._collect_window_transitions_on_leader(
+                    time.monotonic(), max_promotions=1
                 )
 
             if self.max_blocks > 0:
@@ -1201,11 +1203,7 @@ class _PrefetchWindowController:
             payload = self._scatter(
                 payload, self._scatter_channels.PREFETCH_PROGRESS, _exchange=_exchange
             )
-            for s_rid in payload.get("timed_out_staged", ()):
-                self._apply_staged_timeout(s_rid)
-            self._release_evicted_unconsumed(payload.get("evicted_unconsumed", ()))
-            for promo in payload.get("promoted", ()):
-                self._apply_promoted_entry(*promo)
+            self._apply_window_transitions(payload, time.monotonic())
             return rid not in self._staged and rid not in c._ongoing_prefetches
 
         return True
@@ -1270,46 +1268,20 @@ class _PrefetchWindowController:
                                 task, loaded
                             )
 
-            timed_out_staged = self._collect_timed_out_staged_on_leader(now)
-            evicted = self._collect_evictions_on_leader(
-                now,
-                backend_terminal_tids=backend_terminal_tids,
-                new_unconsumed_blocks=new_unconsumed_blocks,
-                skip_staged_rids=set(timed_out_staged),
-            )
-            promoted = self._promote_staged_on_leader(
-                backend_terminal_tids=backend_terminal_tids,
-                new_unconsumed_blocks=new_unconsumed_blocks,
-                evicted_unconsumed_rids=set(evicted),
-                skip_rids=set(timed_out_staged),
-                max_promotions=None,
-            )
             payload["completed"] = completed_entries
-            payload["timed_out_staged"] = timed_out_staged
-            payload["evicted_unconsumed"] = evicted
-            payload["promoted"] = promoted
+            payload.update(
+                self._collect_window_transitions_on_leader(
+                    now,
+                    backend_terminal_tids=backend_terminal_tids,
+                    new_unconsumed_blocks=new_unconsumed_blocks,
+                    max_promotions=None,
+                )
+            )
 
         if self.max_blocks > 0:
             self._consumed_since_poll = False
         payload = self._scatter(payload, self._scatter_channels.PREFETCH_PROGRESS)
-
-        now_apply = time.monotonic()
-        for entry in payload.get("completed", ()):
-            rid, status, loaded, backend_terminal = entry[:4]
-            l2_hit = int(entry[4]) if len(entry) > 4 else 0
-            self._apply_ongoing_completion(
-                rid,
-                status,
-                int(loaded),
-                bool(backend_terminal),
-                now_apply,
-                l2_hit_tokens=l2_hit,
-            )
-        for s_rid in payload.get("timed_out_staged", ()):
-            self._apply_staged_timeout(s_rid)
-        self._release_evicted_unconsumed(payload.get("evicted_unconsumed", ()))
-        for promo in payload.get("promoted", ()):
-            self._apply_promoted_entry(*promo)
+        self._apply_window_transitions(payload, time.monotonic())
 
         return [
             rid not in c._ongoing_prefetches and rid not in self._staged

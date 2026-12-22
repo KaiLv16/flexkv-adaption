@@ -922,6 +922,82 @@ class TestPrefetchWindowGating(unittest.TestCase):
         tried_tids = [call.kwargs["task_ids"] for call in leader.kv_manager.try_wait.call_args_list]
         self.assertEqual(tried_tids, [[501], [502]])
 
+    def test_l1_hit_skip_and_failure_do_not_write_l2_hit_tokens(self):
+        leader = _DummyConnector(is_leader=True, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        follower = _DummyConnector(is_leader=False, needs_sync=True, num_cpu_blocks=256, page_size=64)
+        pw.install_prefetch_window(leader, max_blocks=64)
+        pw.install_prefetch_window(follower, max_blocks=64)
+
+        leader._sync_ctx.scatter.side_effect = lambda obj, channel=None: obj
+        leader.kv_manager.prefetch_async.side_effect = RuntimeError("backend down")
+
+        class _SkipTokens:
+            def __init__(self, skip: bool):
+                self._skip = skip
+
+            def is_l1_full_hit(self):
+                return self._skip
+
+            def __len__(self):
+                return 256
+
+            def __array__(self, dtype=None):
+                return np.arange(256, dtype=dtype or np.int64)
+
+        # Pre-seed stale entries to ensure non-l2_hit_skip paths clear them.
+        for conn in (leader, follower):
+            conn._prefetch_loaded_tokens["k_l1_s"] = 99
+            conn._prefetch_l2_hit_tokens["k_l1_s"] = 99
+            conn._prefetch_loaded_tokens["k_err_s"] = 99
+            conn._prefetch_l2_hit_tokens["k_err_s"] = 99
+
+        # 1) Single prefetch_async on l1_hit_skip and launch exception
+        tid_skip = leader.prefetch_async("k_l1_s", _SkipTokens(True), sglang_req_id="r1")
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftid_skip = follower.prefetch_async("k_l1_s", _SkipTokens(True), sglang_req_id="r1")
+        self.assertEqual((tid_skip, ftid_skip), (-1, -1))
+        for conn in (leader, follower):
+            self.assertNotIn("k_l1_s", conn._prefetch_l2_hit_tokens)
+            self.assertNotIn("k_l1_s", conn._prefetch_loaded_tokens)
+
+        tid_err = leader.prefetch_async("k_err_s", _SkipTokens(False), sglang_req_id="r2")
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftid_err = follower.prefetch_async("k_err_s", _SkipTokens(False), sglang_req_id="r2")
+        self.assertEqual((tid_err, ftid_err), (-1, -1))
+        for conn in (leader, follower):
+            self.assertNotIn("k_err_s", conn._prefetch_l2_hit_tokens)
+            self.assertNotIn("k_err_s", conn._prefetch_loaded_tokens)
+
+        # 2) Batch prefetch_batch_async on l1_hit_skip and launch exception
+        leader._sync_ctx.scatter.reset_mock()
+        for conn in (leader, follower):
+            conn._prefetch_loaded_tokens["k_l1_b"] = 77
+            conn._prefetch_l2_hit_tokens["k_l1_b"] = 77
+            conn._prefetch_loaded_tokens["k_err_b"] = 77
+            conn._prefetch_l2_hit_tokens["k_err_b"] = 77
+
+        tids_b = leader.prefetch_batch_async([
+            ("k_l1_b", _SkipTokens(True), 256, "rb1", None),
+            ("k_err_b", _SkipTokens(False), 256, "rb2", None),
+        ])
+        follower._sync_ctx.scatter.side_effect = [
+            leader._sync_ctx.scatter.call_args_list[-1].args[0]
+        ]
+        ftids_b = follower.prefetch_batch_async([
+            ("k_l1_b", _SkipTokens(True), 256, "rb1", None),
+            ("k_err_b", _SkipTokens(False), 256, "rb2", None),
+        ])
+        self.assertEqual(tids_b, [-1, -1])
+        self.assertEqual(ftids_b, [-1, -1])
+        for conn in (leader, follower):
+            for rid in ("k_l1_b", "k_err_b"):
+                self.assertNotIn(rid, conn._prefetch_l2_hit_tokens)
+                self.assertNotIn(rid, conn._prefetch_loaded_tokens)
+
 
 if __name__ == "__main__":
     unittest.main()
