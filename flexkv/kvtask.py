@@ -544,6 +544,87 @@ class KVTaskManager:
             self._async_probe_executor = executor
         return executor
 
+    @staticmethod
+    def _clear_async_probe_state(task: KVTask) -> Tuple[Optional[Dict[str, Any]], Optional[List[Any]]]:
+        meta = task.async_probe_meta
+        seq_holder = task.async_probe_seq_holder
+        if seq_holder is not None:
+            seq_holder[0] = None
+        task.async_probe_seq_holder = None
+        task.async_probe_pending = False
+        task.async_probe_meta = None
+        task.async_probe_cancel_event = None
+        task.async_probe_future = None
+        return meta, seq_holder
+
+    def _fail_async_probe_task(
+        self,
+        task_id: int,
+        task: KVTask,
+        *,
+        graph: Optional[TransferOpGraph] = None,
+    ) -> None:
+        if graph is not None:
+            self._abort_task_plans(task)
+            self.graph_to_task.pop(graph.graph_id, None)
+            task.shed_heavy_resources()
+        task.transfer_failed = True
+        task.status = TaskStatus.FAILED
+        self._log_task_terminal(task, task.status)
+        if hasattr(self, "_terminal_tasks"):
+            self._terminal_tasks[task_id] = time.monotonic()
+        if task.request_returned:
+            self._release_task(task_id)
+
+    def _attach_prefetch_graph(
+        self, task_id: int, task: KVTask, graph: TransferOpGraph,
+        return_mask: np.ndarray, callback: Any, op_callback_dict: Dict,
+        task_end_op_id: int, *, cpu_matched_fallback: int = 0,
+    ) -> None:
+        task.graph = graph
+        task.return_mask = return_mask
+        task.callback = callback
+        task.op_callback_dict = op_callback_dict
+        task.task_end_op_id = task_end_op_id
+        task.prefetch_has_swa_remote = any(
+            op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
+            for op in graph._op_map.values()
+        )
+        task.prefetch_local_hit_blocks = int(
+            getattr(callback, "prefetch_local_hit_blocks", 0)
+            or getattr(callback, "cpu_matched_blocks", 0)
+            or cpu_matched_fallback
+        )
+        self.graph_to_task[graph.graph_id] = task_id
+        self._log_task_created(task)
+
+    def _register_prefetch_task(
+        self, task_id: int, token_ids: np.ndarray, fake_slot_mapping: np.ndarray,
+        fake_token_mask: np.ndarray, namespace: Optional[List[str]], swa_aware: bool,
+        get_result: Tuple[TransferOpGraph, np.ndarray, Any, Dict, int],
+        *, cpu_matched_fallback: int = 0,
+    ) -> None:
+        graph, return_mask, callback, op_callback_dict, task_end_op_id = get_result
+        key = self._gen_prefetch_key(token_ids, namespace)
+        task = KVTask(
+            task_id=task_id, task_type=TaskType.PREFETCH, task_end_op_id=task_end_op_id,
+            task_end_op_finished=False, status=TaskStatus.READY, token_ids=token_ids,
+            slot_mapping=fake_slot_mapping, token_mask=fake_token_mask, graph=graph,
+            return_mask=return_mask, callback=callback, op_callback_dict=op_callback_dict,
+            prefetch_namespace=namespace, prefetch_swa_aware=swa_aware, prefetch_key=key,
+        )
+        job = getattr(callback, "prefetch_job", None)
+        if job is not None:
+            task.prefetch_job = job
+            task.prefetch_planned_hit_blocks = int(callback.prefetch_planned_hit_blocks)
+            self.prefetch_jobs[task_id] = job
+        self.tasks[task_id] = task
+        self.prefetch_tasks[key] = task_id
+        self._attach_prefetch_graph(
+            task_id, task, graph, return_mask, callback, op_callback_dict,
+            task_end_op_id, cpu_matched_fallback=cpu_matched_fallback,
+        )
+
     def _drain_async_prefetch_probes(self) -> None:
         result_queue = getattr(self, "_async_probe_results", None)
         if result_queue is None:
@@ -557,15 +638,7 @@ class KVTaskManager:
             if task is None or not task.async_probe_pending:
                 continue
             self._async_probe_inflight = max(0, getattr(self, "_async_probe_inflight", 0) - 1)
-            meta = task.async_probe_meta
-            task.async_probe_meta = None
-            task.async_probe_cancel_event = None
-            task.async_probe_future = None
-            seq_holder = task.async_probe_seq_holder
-            if seq_holder is not None:
-                seq_holder[0] = None
-            task.async_probe_seq_holder = None
-            task.async_probe_pending = False
+            meta, _ = self._clear_async_probe_state(task)
             if task.cancel_requested:
                 task.status = TaskStatus.CANCELLED
                 self._log_task_terminal(task, task.status)
@@ -577,13 +650,7 @@ class KVTaskManager:
                     task_id,
                     probe_error,
                 )
-                task.transfer_failed = True
-                task.status = TaskStatus.FAILED
-                self._log_task_terminal(task, task.status)
-                if hasattr(self, "_terminal_tasks"):
-                    self._terminal_tasks[task_id] = time.monotonic()
-                if task.request_returned:
-                    self._release_task(task_id)
+                self._fail_async_probe_task(task_id, task)
                 continue
             try:
                 with self.cache_engine._cache_tree_lock:
@@ -608,29 +675,11 @@ class KVTaskManager:
                     task_id,
                     exc,
                 )
-                task.transfer_failed = True
-                task.status = TaskStatus.FAILED
-                self._log_task_terminal(task, task.status)
-                if hasattr(self, "_terminal_tasks"):
-                    self._terminal_tasks[task_id] = time.monotonic()
-                if task.request_returned:
-                    self._release_task(task_id)
+                self._fail_async_probe_task(task_id, task)
                 continue
-            task.graph = graph
-            task.return_mask = return_mask
-            task.callback = callback
-            task.op_callback_dict = op_callback_dict
-            task.task_end_op_id = task_end_op_id
-            task.prefetch_local_hit_blocks = int(
-                getattr(callback, "prefetch_local_hit_blocks", 0)
-                or getattr(callback, "cpu_matched_blocks", 0)
+            self._attach_prefetch_graph(
+                task_id, task, graph, return_mask, callback, op_callback_dict, task_end_op_id
             )
-            task.prefetch_has_swa_remote = any(
-                op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
-                for op in graph._op_map.values()
-            )
-            self.graph_to_task[graph.graph_id] = task_id
-            self._log_task_created(task)
             self._process_empty_graph(task_id)
             try:
                 self._launch_task(task_id)
@@ -643,16 +692,7 @@ class KVTaskManager:
                 )
                 if task.status == TaskStatus.READY:
                     # Guaranteed zero handles submitted: roll back plans and fail cleanly.
-                    self._abort_task_plans(task)
-                    task.transfer_failed = True
-                    task.status = TaskStatus.FAILED
-                    self._log_task_terminal(task, task.status)
-                    self.graph_to_task.pop(graph.graph_id, None)
-                    task.shed_heavy_resources()
-                    if hasattr(self, "_terminal_tasks"):
-                        self._terminal_tasks[task_id] = time.monotonic()
-                    if task.request_returned:
-                        self._release_task(task_id)
+                    self._fail_async_probe_task(task_id, task, graph=graph)
                 else:
                     # Partial multi-handle submit: outcome uncertain, fail-closed
                     # by retaining plans/graph until backend handles drain.
@@ -707,53 +747,24 @@ class KVTaskManager:
                         else (local_blocks >= req.block_end_idx)
                     )
                     if not swa_aware and skip_remote_probe:
-                        graph, return_mask, callback, op_callback_dict, task_end_op_id = (
-                            self.cache_engine._get_locked(
-                                request_id=task_id,
-                                sequence_meta=req.sequence_meta,
-                                block_start_idx=req.block_start_idx,
-                                block_end_idx=req.block_end_idx,
-                                gpu_block_ids=req.gpu_block_ids,
-                                token_mask=fake_token_mask,
-                                temp_cache_strategy=resolved_strategy,
-                                dp_client_id=dp_client_id,
-                                swa_aware=swa_aware,
-                                precomputed_remote_match=empty_remote_res,
-                                precomputed_remote_start=req.block_end_idx,
-                            )
-                        )
-                        prefetch_has_swa_remote = any(
-                            op.transfer_type == TransferType.REMOTE2H
-                            and getattr(op, "is_swa", False)
-                            for op in graph._op_map.values()
-                        )
-                        self.tasks[task_id] = KVTask(
-                            task_id=task_id,
-                            task_type=TaskType.PREFETCH,
-                            task_end_op_id=task_end_op_id,
-                            task_end_op_finished=False,
-                            status=TaskStatus.READY,
-                            token_ids=token_ids,
-                            slot_mapping=fake_slot_mapping,
+                        get_result = self.cache_engine._get_locked(
+                            request_id=task_id,
+                            sequence_meta=req.sequence_meta,
+                            block_start_idx=req.block_start_idx,
+                            block_end_idx=req.block_end_idx,
+                            gpu_block_ids=req.gpu_block_ids,
                             token_mask=fake_token_mask,
-                            graph=graph,
-                            return_mask=return_mask,
-                            callback=callback,
-                            op_callback_dict=op_callback_dict,
-                            prefetch_has_swa_remote=prefetch_has_swa_remote,
-                            prefetch_namespace=namespace,
-                            prefetch_swa_aware=swa_aware,
-                            prefetch_local_hit_blocks=int(
-                                getattr(callback, "prefetch_local_hit_blocks", 0)
-                                or getattr(callback, "cpu_matched_blocks", 0)
-                                or cpu_res.num_matched_blocks
-                            ),
+                            temp_cache_strategy=resolved_strategy,
+                            dp_client_id=dp_client_id,
+                            swa_aware=swa_aware,
+                            precomputed_remote_match=empty_remote_res,
+                            precomputed_remote_start=req.block_end_idx,
                         )
-                        key = self._gen_prefetch_key(token_ids, namespace)
-                        self.tasks[task_id].prefetch_key = key
-                        self.prefetch_tasks[key] = task_id
-                        self.graph_to_task[graph.graph_id] = task_id
-                        self._log_task_created(self.tasks[task_id])
+                        self._register_prefetch_task(
+                            task_id, token_ids, fake_slot_mapping, fake_token_mask,
+                            namespace, swa_aware, get_result,
+                            cpu_matched_fallback=cpu_res.num_matched_blocks,
+                        )
                         return
 
                 queried_start = (
@@ -838,11 +849,7 @@ class KVTaskManager:
                     )
                     task = self.tasks.get(task_id)
                     if task is not None:
-                        task.async_probe_pending = False
-                        task.async_probe_meta = None
-                        task.async_probe_cancel_event = None
-                        task.async_probe_future = None
-                        task.async_probe_seq_holder = None
+                        self._clear_async_probe_state(task)
                         task.status = TaskStatus.FAILED
                         self._log_task_terminal(task, task.status)
                         self._release_task(task_id)
@@ -850,7 +857,7 @@ class KVTaskManager:
                 self.tasks[task_id].async_probe_future = fut
                 return
 
-        graph, return_mask, callback, op_callback_dict, task_end_op_id = self.cache_engine.get(
+        get_result = self.cache_engine.get(
             request_id=task_id,
             token_ids=token_ids,
             token_mask=fake_token_mask,
@@ -859,40 +866,10 @@ class KVTaskManager:
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
             swa_aware=swa_aware)
-        prefetch_has_swa_remote = any(
-            op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
-            for op in graph._op_map.values()
+        self._register_prefetch_task(
+            task_id, token_ids, fake_slot_mapping, fake_token_mask,
+            namespace, swa_aware, get_result,
         )
-        self.tasks[task_id] = KVTask(
-            task_id=task_id,
-            task_type=TaskType.PREFETCH,
-            task_end_op_id=task_end_op_id,
-            task_end_op_finished=False,
-            status=TaskStatus.READY,  # gpu slots are not needed for prefetch
-            token_ids=token_ids,
-            slot_mapping=fake_slot_mapping,  # ignore slot_mapping for prefetch
-            token_mask=fake_token_mask,  # ignore token_mask for prefetch
-            graph=graph,
-            return_mask=return_mask,
-            callback=callback,
-            op_callback_dict=op_callback_dict,
-            prefetch_has_swa_remote=prefetch_has_swa_remote,
-            prefetch_namespace=namespace,
-            prefetch_swa_aware=swa_aware)
-        job = getattr(callback, "prefetch_job", None)
-        if job is not None:
-            task = self.tasks[task_id]
-            task.prefetch_job = job
-            task.prefetch_local_hit_blocks = int(callback.prefetch_local_hit_blocks)
-            task.prefetch_planned_hit_blocks = int(callback.prefetch_planned_hit_blocks)
-            self.prefetch_jobs[task_id] = job
-
-        key = self._gen_prefetch_key(token_ids, namespace)
-        self.tasks[task_id].prefetch_key = key
-        self.prefetch_tasks[key] = task_id
-
-        self.graph_to_task[graph.graph_id] = task_id
-        self._log_task_created(self.tasks[task_id])
 
     def _launch_task(self, task_id: int) -> None:
         transfer_graph = self.check_task_ready(task_id)
@@ -1244,14 +1221,7 @@ class KVTaskManager:
                 self._async_probe_inflight = max(
                     0, getattr(self, "_async_probe_inflight", 0) - 1
                 )
-                seq_holder = getattr(task, "async_probe_seq_holder", None)
-                if seq_holder is not None:
-                    seq_holder[0] = None
-                task.async_probe_seq_holder = None
-                task.async_probe_pending = False
-                task.async_probe_meta = None
-                task.async_probe_cancel_event = None
-                task.async_probe_future = None
+                self._clear_async_probe_state(task)
                 task.status = TaskStatus.CANCELLED
                 self._log_task_terminal(task, task.status)
                 self._release_task(task_id)

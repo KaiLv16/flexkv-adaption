@@ -115,22 +115,29 @@ class _FakeKVTask(SimpleNamespace):
 
 
 class _DummyKVTaskEngine:
+    _KVTASK_ENV = {
+        "Optional": None,
+        "List": list,
+        "Any": object,
+        "Dict": dict,
+        "Tuple": tuple,
+        "TransferOpGraph": object,
+        "DEFAULT_CACHE_STRATEGY": _FakeStrategy(),
+        "resolve_get_cache_strategy": lambda use_mc, s: s,
+        "GlobalCacheEngine": _DummyGlobalEngine,
+        "KVTask": _FakeKVTask,
+        "TaskType": SimpleNamespace(PREFETCH="prefetch"),
+        "TaskStatus": SimpleNamespace(READY="ready"),
+        "TransferType": SimpleNamespace(REMOTE2H="remote2h"),
+    }
+    _attach_prefetch_graph = _extract_func(
+        KVTASK_PATH, "_attach_prefetch_graph", cls_name="KVTaskManager", env_extra=_KVTASK_ENV
+    )
+    _register_prefetch_task = _extract_func(
+        KVTASK_PATH, "_register_prefetch_task", cls_name="KVTaskManager", env_extra=_KVTASK_ENV
+    )
     _create_prefetch_task = _extract_func(
-        KVTASK_PATH,
-        "_create_prefetch_task",
-        cls_name="KVTaskManager",
-        env_extra={
-            "Optional": None,
-            "List": list,
-            "Any": object,
-            "DEFAULT_CACHE_STRATEGY": _FakeStrategy(),
-            "resolve_get_cache_strategy": lambda use_mc, s: s,
-            "GlobalCacheEngine": _DummyGlobalEngine,
-            "KVTask": _FakeKVTask,
-            "TaskType": SimpleNamespace(PREFETCH="prefetch"),
-            "TaskStatus": SimpleNamespace(READY="ready"),
-            "TransferType": SimpleNamespace(REMOTE2H="remote2h"),
-        },
+        KVTASK_PATH, "_create_prefetch_task", cls_name="KVTaskManager", env_extra=_KVTASK_ENV
     )
 
     def __init__(self, cache_engine: _DummyGlobalEngine):
