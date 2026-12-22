@@ -585,3 +585,381 @@ def test_prepare_and_flush_layerwise_loads_launch_failure_is_fail_closed(
     finally:
         for f in fixtures:
             next(f, None)
+
+
+class _StubLayerEvent:
+    def __init__(self):
+        self._finished = True
+        self._wait_started = False
+        self._pending = 0
+        self.wait_remaining = []
+
+    def reset_for_new_transfer(self):
+        self._finished = False
+        self._wait_started = False
+        self._pending = 0
+        self.wait_remaining = []
+
+    def add_transfer(self):
+        self._pending += 1
+
+    def remove_transfer(self):
+        self._pending = max(0, self._pending - 1)
+
+    def pending_transfers(self):
+        return self._pending
+
+    def mark_reusable(self):
+        self._finished = True
+        self._wait_started = False
+        self._pending = 0
+
+
+class _StubLayerDoneCounter:
+    def __init__(self, num_counters=3, num_layers=2):
+        self.num_counters = num_counters
+        self.num_layers = num_layers
+        self.events = [_StubLayerEvent() for _ in range(num_counters)]
+        self.producer_index = num_counters - 1
+        self.consumer_index = -1
+        self._task_to_producer = {}
+        self._consumer_task_ids = []
+        self._cls = FlexKVLayerDoneCounter
+
+    def expected_transfer_count(self, counter_id, *, allow_unclaimed_active=False):
+        return self._cls.expected_transfer_count(
+            self, counter_id, allow_unclaimed_active=allow_unclaimed_active
+        )
+
+    def register_task(self, task_id, producer_id):
+        return self._cls.register_task(self, task_id, producer_id)
+
+    def register_task_with_explicit_counter_id(self, task_id, counter_id):
+        return self._cls.register_task_with_explicit_counter_id(
+            self, task_id, counter_id
+        )
+
+    def update_producer(self):
+        return self._cls.update_producer(self)
+
+    def set_consumer(self, task_id):
+        return self._cls.set_consumer(self, task_id)
+
+    def rollback_prepared_transfer(
+        self, task_id, producer_id, *, transfer_added, prev_producer_index=None
+    ):
+        return self._cls.rollback_prepared_transfer(
+            self,
+            task_id,
+            producer_id,
+            transfer_added=transfer_added,
+            prev_producer_index=prev_producer_index,
+        )
+
+    def validate_prepared_batch(self, task_ids, producer_id):
+        return self._cls.validate_prepared_batch(self, task_ids, producer_id)
+
+    def coalesce_prepared_batch(self, task_ids, producer_id):
+        return self._cls.coalesce_prepared_batch(self, task_ids, producer_id)
+
+    def abort_unregistered_selection(self, producer_id, *, prev_producer_index=None):
+        return self._cls.abort_unregistered_selection(
+            self, producer_id, prev_producer_index=prev_producer_index
+        )
+
+    def finish_active_consumer(self):
+        assert self.consumer_index >= 0
+        self.events[self.consumer_index].mark_reusable()
+        self.consumer_index = -1
+        self._consumer_task_ids.clear()
+
+
+def test_flexkv_comm_sync_agrees_tp_cp_and_pp_guard(monkeypatch):
+    import torch.distributed as dist_mod
+    from flexkv.integration.sglang.comm import FlexKVComm
+
+    def _run_4ranks(sigs, *, cp_size=1):
+        tp_size = 4 // cp_size
+        tp_barriers = [threading.Barrier(tp_size) for _ in range(cp_size)]
+        cp_barriers = [threading.Barrier(cp_size) for _ in range(tp_size)]
+        tp_boxes = [{} for _ in range(cp_size)]
+        cp_boxes = [{} for _ in range(tp_size)]
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            kind, gid, r = group
+            arr = tensor.numpy()
+            if kind == "tp":
+                tp_boxes[gid][r] = arr.copy()
+                tp_barriers[gid].wait()
+                reduced = np.minimum.reduce([tp_boxes[gid][k] for k in range(tp_size)])
+                tp_barriers[gid].wait()
+            else:
+                cp_boxes[gid][r] = arr.copy()
+                cp_barriers[gid].wait()
+                reduced = np.minimum.reduce([cp_boxes[gid][k] for k in range(cp_size)])
+                cp_barriers[gid].wait()
+            tensor.copy_(torch.from_numpy(reduced))
+
+        monkeypatch.setattr(dist_mod, "all_reduce", _fake_all_reduce, raising=False)
+
+        comms = []
+        for idx in range(4):
+            tp_r = idx % tp_size
+            cp_r = idx // tp_size
+            c = FlexKVComm.__new__(FlexKVComm)
+            c.pp_size = 1
+            c.attn_tp_size = tp_size
+            c.attn_cp_size = cp_size
+            c.attn_tp_cpu_group = ("tp", cp_r, tp_r) if tp_size > 1 else None
+            c.attn_cp_cpu_group = ("cp", tp_r, cp_r) if cp_size > 1 else None
+            comms.append(c)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(lambda i: comms[i].sync_agrees(sigs[i]), range(4)))
+
+    sig_a = b"0123456789abcdef"
+    sig_b = b"0123456789abcdeg"
+    assert _run_4ranks([sig_a] * 4, cp_size=1) == [True] * 4
+    assert _run_4ranks([sig_a] * 4, cp_size=2) == [True] * 4
+    assert _run_4ranks([sig_a, sig_a, sig_b, sig_a], cp_size=2) == [False] * 4
+    assert _run_4ranks([sig_a, sig_a, None, sig_a], cp_size=1) == [False] * 4
+    assert _run_4ranks([None] * 4, cp_size=2) == [False] * 4
+
+    c_pp = FlexKVComm.__new__(FlexKVComm)
+    c_pp.pp_size = 2
+    with pytest.raises(RuntimeError, match="PP=1"):
+        c_pp.sync_agrees(sig_a)
+
+
+def test_layer_done_counter_explicit_sync_and_safe_producer_rollback():
+    ctr = _StubLayerDoneCounter(num_counters=3, num_layers=2)
+    assert ctr.producer_index == 2
+
+    ctr.register_task_with_explicit_counter_id(101, 1)
+    assert ctr.producer_index == 1
+
+    ctr.events[2].mark_reusable()
+    pid = ctr.update_producer()
+    assert pid == 2
+    ctr.abort_unregistered_selection(pid, prev_producer_index=1)
+    assert ctr.producer_index == 1
+    assert ctr.events[2]._finished is True
+
+    pid = ctr.update_producer()
+    assert pid == 2
+    ctr.register_task(202, pid)
+    ctr.set_consumer(202)
+    ctr.rollback_prepared_transfer(202, pid, transfer_added=True, prev_producer_index=1)
+    assert ctr.producer_index == 1
+    assert ctr.consumer_index == -1
+    assert ctr.events[2]._finished is True
+
+
+def _make_layerwise_rank_connector(
+    world_rank, is_leader, *, is_pp_active=False, send_remote=False, with_sync_agrees=True
+):
+    c = FlexKVConnector.__new__(FlexKVConnector)
+    c.enable_layerwise = True
+    c.page_size = 1
+    c.layer_done_counter = _StubLayerDoneCounter(num_counters=3, num_layers=2)
+    c._cache_layer_split = False
+    c._invalidate_layer_split_cache = None
+    c._layerwise_generation = 0
+    c._layerwise_batch_launch_error = None
+    c._swa_kv_pool = None
+    c._prepared_layerwise_loads = {}
+    c._pending_lookups = {}
+    c._pending_lookup_contexts = {}
+    c._launched_load_tids = []
+    c._launched_load_contexts = {}
+    c._prefetch_contexts = {}
+    c._ongoing_prefetches = {}
+    c._inflight_loads = {}
+    c._completed_layerwise = []
+    c._inflight_stores = {}
+    c._log_cache_op = MagicMock()
+    c.tp_client = MagicMock()
+    c._sync_ctx = SimpleNamespace(
+        is_sync_leader=is_leader,
+        needs_sync=True,
+        world_rank=world_rank,
+        is_pp_active=is_pp_active,
+        should_send_slot_mapping_to_remote=send_remote,
+    )
+    if with_sync_agrees:
+        c._sync_ctx.sync_agrees = None
+    c.kv_manager = MagicMock()
+    c.kv_manager.launch.return_value = [900]
+    return c
+
+
+def test_prepare_and_flush_layerwise_loads_two_collectives_and_rollbacks():
+    def _wire_collectives(ranks):
+        barrier = threading.Barrier(4)
+        sigs = {}
+        scatter_box = {}
+        votes = {}
+
+        def _make_sync_agrees(r):
+            def _sa(sig):
+                sigs[r] = sig
+                barrier.wait()
+                vals = list(sigs.values())
+                ok = all(v is not None for v in vals) and len(set(vals)) == 1
+                barrier.wait()
+                return ok
+
+            return _sa
+
+        def _make_scatter(r):
+            def _sc(val, **kwargs):
+                ch = kwargs.get("channel")
+                if r == 0:
+                    scatter_box[ch] = val
+                barrier.wait()
+                out = scatter_box[ch]
+                barrier.wait()
+                return out
+
+            return _sc
+
+        def _make_ar(r):
+            def _ar(v):
+                votes[r] = v
+                barrier.wait()
+                out = min(votes.values())
+                barrier.wait()
+                return out
+
+            return _ar
+
+        for idx, c in enumerate(ranks):
+            c._sync_ctx.sync_agrees = MagicMock(side_effect=_make_sync_agrees(idx))
+            c._sync_ctx.scatter = MagicMock(side_effect=_make_scatter(idx))
+            c._sync_ctx.all_reduce_min = MagicMock(side_effect=_make_ar(idx))
+
+    ranks = [_make_layerwise_rank_connector(r, r == 0) for r in range(4)]
+    _wire_collectives(ranks)
+    for c in ranks:
+        c._pending_lookups = {"a": 1, "b": 2}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(
+            pool.map(
+                lambda r: ranks[r].prepare_and_flush_layerwise_loads(
+                    [("a", torch.arange(4)), ("b", torch.arange(4))]
+                ),
+                range(4),
+            )
+        )
+
+    for c in ranks:
+        assert c._layerwise_batch_launch_error is None
+        assert c._sync_ctx.sync_agrees.call_count == 1
+        assert c._sync_ctx.scatter.call_count == 1
+        assert c._sync_ctx.all_reduce_min.call_count == 0
+        assert not c._pending_lookups
+        c.layer_done_counter.finish_active_consumer()
+
+    for c in ranks:
+        c._sync_ctx.sync_agrees.reset_mock()
+        c._sync_ctx.scatter.reset_mock()
+        c._sync_ctx.all_reduce_min.reset_mock()
+        c._pending_lookups = {"c": 3, "d": 4}
+    prev_producers = [c.layer_done_counter.producer_index for c in ranks]
+
+    def _run_mismatch(r):
+        items = [("c", torch.arange(8 if r == 2 else 4)), ("d", torch.arange(4))]
+        with pytest.raises(RuntimeError, match="preparation rejected"):
+            ranks[r].prepare_and_flush_layerwise_loads(items)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_run_mismatch, range(4)))
+
+    for r, c in enumerate(ranks):
+        assert c.layer_done_counter.producer_index == prev_producers[r]
+        assert c.layer_done_counter.consumer_index == -1
+        assert not c._pending_lookups
+        assert not c._layerwise_batch_launch_error
+
+    for c in ranks:
+        c._pending_lookups = {"e": 5}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(
+            pool.map(
+                lambda r: ranks[r].prepare_and_flush_layerwise_loads(
+                    [("e", torch.arange(4))]
+                ),
+                range(4),
+            )
+        )
+    assert ranks[0].kv_manager.launch.call_count == 2
+    for c in ranks:
+        assert c.layer_done_counter.producer_index == ranks[0].layer_done_counter.producer_index
+        c.layer_done_counter.finish_active_consumer()
+
+    ranks_empty = [_make_layerwise_rank_connector(r, r == 0) for r in range(4)]
+    _wire_collectives(ranks_empty)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(
+            pool.map(
+                lambda r: ranks_empty[r].prepare_and_flush_layerwise_loads([], allow_empty=True),
+                range(4),
+            )
+        )
+    for c in ranks_empty:
+        assert c._sync_ctx.sync_agrees.call_count == 1
+        assert c._sync_ctx.scatter.call_count == 0
+        c._sync_ctx.sync_agrees.reset_mock()
+        c._pending_lookups = {"z": 9}
+
+    def _run_half_empty(r):
+        items = [("z", torch.arange(4))] if r == 0 else []
+        with pytest.raises(RuntimeError, match="preparation rejected"):
+            ranks_empty[r].prepare_and_flush_layerwise_loads(items, allow_empty=not items)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_run_half_empty, range(4)))
+    for c in ranks_empty:
+        assert c.layer_done_counter.producer_index == 2
+        assert c.layer_done_counter.consumer_index == -1
+
+    ranks_err = [_make_layerwise_rank_connector(r, r == 0) for r in range(4)]
+    _wire_collectives(ranks_err)
+    ranks_err[0].kv_manager.launch.side_effect = OSError("server down")
+    for c in ranks_err:
+        c._pending_lookups = {"x": 11}
+
+    def _run_err(r):
+        with pytest.raises(RuntimeError, match="launch failed"):
+            ranks_err[r].prepare_and_flush_layerwise_loads([("x", torch.arange(4))])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_run_err, range(4)))
+    for c in ranks_err:
+        assert "server down" in c._layerwise_batch_launch_error
+
+    for pp_active, send_remote in ((True, False), (False, True)):
+        ranks_pp = [
+            _make_layerwise_rank_connector(
+                r, r == 0, is_pp_active=pp_active, send_remote=send_remote
+            )
+            for r in range(4)
+        ]
+        _wire_collectives(ranks_pp)
+        for c in ranks_pp:
+            c._pending_lookups = {"p": 12}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(
+                pool.map(
+                    lambda r: ranks_pp[r].prepare_and_flush_layerwise_loads(
+                        [("p", torch.arange(4))]
+                    ),
+                    range(4),
+                )
+            )
+        for c in ranks_pp:
+            assert c._sync_ctx.sync_agrees.call_count == 0
+            assert c._sync_ctx.scatter.call_count == 2
+            assert c._sync_ctx.all_reduce_min.call_count == 1
+

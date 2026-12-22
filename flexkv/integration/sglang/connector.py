@@ -1665,22 +1665,54 @@ class FlexKVConnector:
                 merged_requests=len(members), expected_signal_count=1,
             )
 
+    @staticmethod
+    def _layerwise_manifest_signature(
+        generation: int,
+        producer_id: int,
+        expected_count: int,
+        entries: Sequence[Tuple[Any, ...]],
+    ) -> bytes:
+        hasher = hashlib.blake2b(digest_size=16)
+        hasher.update(
+            struct.pack(
+                "<qqqq", int(CMD_LAYERWISE), generation, producer_id, expected_count
+            )
+        )
+        for rid, task_id, slots_len, swa_len, slot_sig in entries:
+            rid_bytes = rid.encode("utf-8")
+            sig_bytes = b"" if slot_sig is None else bytes(slot_sig)
+            hasher.update(
+                struct.pack(
+                    "<Qqqqq",
+                    len(rid_bytes),
+                    int(task_id),
+                    int(slots_len),
+                    int(swa_len),
+                    -1 if slot_sig is None else len(sig_bytes),
+                )
+            )
+            hasher.update(rid_bytes)
+            if sig_bytes:
+                hasher.update(sig_bytes)
+        return hasher.digest()
+
     def prepare_and_flush_layerwise_loads(
         self,
         items: Sequence[Tuple[str, torch.Tensor]],
         *,
         allow_empty: bool = False,
     ) -> None:
-        """Fuse layerwise preflight and batch H2D launch into one round-trip.
+        """Fuse layerwise preflight and batch H2D launch into minimal collectives.
 
-        Eliminates the redundant manifest scatter and ready all_reduce between
-        ``prepare_layerwise_loads`` and ``flush_layerwise_loads`` while keeping
-        identical all-rank manifest validation, preflight rollback, and
-        fail-closed launch error handling (``_layerwise_batch_launch_error``).
+        On node-local PP=1 setups, replaces the manifest scatter + ready vote
+        with a single ``sync_agrees`` digest check over the generation, entries,
+        and locally advanced counter selection, reducing happy-path collectives
+        from 3 to 2 (``sync_agrees`` + ``LAYERWISE_BATCH`` scatter). Cross-node
+        or PP>1 paths retain the explicit manifest scatter + ready vote.
 
         When ``allow_empty=True``, an empty ``items`` list still participates
-        in the manifest scatter and readiness vote so a non-empty-vs-empty
-        rank admission mismatch fails fast instead of deadlocking.
+        in preflight sync so a non-empty-vs-empty rank admission mismatch fails
+        fast instead of deadlocking.
         """
         if not items and not allow_empty:
             return
@@ -1692,6 +1724,13 @@ class FlexKVConnector:
         prepared = getattr(self, "_prepared_layerwise_loads", {})
         rids = [rid for rid, _ in items]
         generation = getattr(self, "_layerwise_generation", 0)
+        use_fused_agrees = bool(
+            sync.needs_sync
+            and not getattr(sync, "is_pp_active", False)
+            and not getattr(sync, "should_send_slot_mapping_to_remote", False)
+            and callable(getattr(sync, "sync_agrees", None))
+        )
+        prev_producer_index = counter.producer_index
         producer_id = -1
         selected_new_counter = False
         expected_count = 0
@@ -1726,7 +1765,7 @@ class FlexKVConnector:
                 ))
             if len({member.task_id for _, member in members}) != len(members):
                 raise RuntimeError("Duplicate FlexKV task in layerwise restore")
-            if members and sync.is_sync_leader:
+            if members and (sync.is_sync_leader or use_fused_agrees or not sync.needs_sync):
                 producer_id = counter.update_producer()
                 selected_new_counter = counter.consumer_index != producer_id
                 expected_count = counter.expected_transfer_count(
@@ -1735,72 +1774,116 @@ class FlexKVConnector:
         except Exception as exc:  # noqa: BLE001
             local_error = str(exc)
 
-        manifest = {
-            "cmd": CMD_LAYERWISE,
-            "entries": entries,
-            "producer_id": producer_id,
-            "generation": generation,
-            "expected_signal_count": expected_count,
-            "error": local_error,
-        }
-        if sync.needs_sync:
+        task_ids = [member.task_id for _, member in members]
+        if use_fused_agrees or not sync.needs_sync:
+            try:
+                if local_error is not None:
+                    raise RuntimeError(local_error)
+                for offset, (_, member) in enumerate(members):
+                    member.producer_id = producer_id
+                    counter.register_task(member.task_id, producer_id)
+                    registered.append((member.task_id, False))
+                    counter.set_consumer(member.task_id)
+                    registered[len(registered) - 1] = (member.task_id, True)
+                    if counter.events[producer_id].pending_transfers() != expected_count + offset:
+                        raise RuntimeError(
+                            "FlexKV layerwise signal-count changed during registration"
+                        )
+                if members:
+                    counter.validate_prepared_batch(task_ids, producer_id)
+                    if self._invalidate_layer_split_cache is not None:
+                        self._invalidate_layer_split_cache()
+            except Exception as exc:  # noqa: BLE001
+                local_error = str(exc)
+
+            self._layerwise_generation = generation + 1
+            manifest_sig = (
+                None
+                if local_error is not None
+                else self._layerwise_manifest_signature(
+                    generation, producer_id, expected_count, entries
+                )
+            )
+            ready = (
+                int(sync.sync_agrees(manifest_sig))
+                if use_fused_agrees
+                else int(local_error is None)
+            )
+        else:
+            manifest = {
+                "cmd": CMD_LAYERWISE,
+                "entries": entries,
+                "producer_id": producer_id,
+                "generation": generation,
+                "expected_signal_count": expected_count,
+                "error": local_error,
+            }
             manifest = sync.scatter(
                 manifest, channel=FlexKVScatterChannel.LAYERWISE_MANIFEST
             )
+            try:
+                if local_error or manifest.get("error"):
+                    raise RuntimeError(local_error or manifest["error"])
+                if (
+                    manifest.get("cmd") != CMD_LAYERWISE
+                    or manifest["generation"] != generation
+                    or manifest["entries"] != entries
+                ):
+                    raise RuntimeError("FlexKV layerwise manifest differs across ranks")
+                producer_id = manifest["producer_id"]
+                expected_count = manifest["expected_signal_count"]
+                if members and not sync.is_sync_leader and (
+                    counter.expected_transfer_count(producer_id) != expected_count
+                ):
+                    raise RuntimeError("FlexKV layerwise batch boundary differs across ranks")
+                for offset, (_, member) in enumerate(members):
+                    member.producer_id = producer_id
+                    if sync.should_send_slot_mapping_to_remote:
+                        self._send_slot_mapping_to_remote(
+                            member.task_id, member.slot_mapping
+                        )
+                    if sync.is_sync_leader:
+                        counter.register_task(member.task_id, producer_id)
+                    else:
+                        counter.register_task_with_explicit_counter_id(
+                            member.task_id, producer_id
+                        )
+                    registered.append((member.task_id, False))
+                    counter.set_consumer(member.task_id)
+                    registered[len(registered) - 1] = (member.task_id, True)
+                    if counter.events[producer_id].pending_transfers() != expected_count + offset:
+                        raise RuntimeError(
+                            "FlexKV layerwise signal-count changed during registration"
+                        )
+                if members:
+                    counter.validate_prepared_batch(task_ids, producer_id)
+                    if self._invalidate_layer_split_cache is not None:
+                        self._invalidate_layer_split_cache()
+            except Exception as exc:  # noqa: BLE001
+                local_error = str(exc)
 
-        task_ids = [member.task_id for _, member in members]
-        try:
-            if local_error or manifest.get("error"):
-                raise RuntimeError(local_error or manifest["error"])
-            if (
-                manifest.get("cmd") != CMD_LAYERWISE
-                or manifest["generation"] != generation
-                or manifest["entries"] != entries
-            ):
-                raise RuntimeError("FlexKV layerwise manifest differs across ranks")
-            producer_id = manifest["producer_id"]
-            expected_count = manifest["expected_signal_count"]
-            if members and not sync.is_sync_leader and (
-                counter.expected_transfer_count(producer_id) != expected_count
-            ):
-                raise RuntimeError("FlexKV layerwise batch boundary differs across ranks")
-            for offset, (_, member) in enumerate(members):
-                member.producer_id = producer_id
-                if sync.should_send_slot_mapping_to_remote:
-                    self._send_slot_mapping_to_remote(
-                        member.task_id, member.slot_mapping
-                    )
-                if sync.is_sync_leader:
-                    counter.register_task(member.task_id, producer_id)
-                else:
-                    counter.register_task_with_explicit_counter_id(
-                        member.task_id, producer_id
-                    )
-                registered.append((member.task_id, False))
-                counter.set_consumer(member.task_id)
-                registered[len(registered) - 1] = (member.task_id, True)
-                if counter.events[producer_id].pending_transfers() != expected_count + offset:
-                    raise RuntimeError("FlexKV layerwise signal-count changed during registration")
-            if members:
-                counter.validate_prepared_batch(task_ids, producer_id)
-                if self._invalidate_layer_split_cache is not None:
-                    self._invalidate_layer_split_cache()
-        except Exception as exc:  # noqa: BLE001
-            local_error = str(exc)
+            self._layerwise_generation = generation + 1
+            ready = sync.all_reduce_min(int(local_error is None))
 
-        self._layerwise_generation = generation + 1
-        ready = int(local_error is None)
-        if sync.needs_sync:
-            ready = sync.all_reduce_min(ready)
+        rollback_prev = prev_producer_index if selected_new_counter else None
         if not ready:
             cleanup_error = None
             try:
                 for task_id, transfer_added in reversed(registered):
                     counter.rollback_prepared_transfer(
-                        task_id, producer_id, transfer_added=transfer_added
+                        task_id,
+                        producer_id,
+                        transfer_added=transfer_added,
+                        prev_producer_index=rollback_prev,
                     )
-                if not registered and sync.is_sync_leader and selected_new_counter:
-                    counter.abort_unregistered_selection(producer_id)
+                if (
+                    not registered
+                    and selected_new_counter
+                    and (sync.is_sync_leader or use_fused_agrees or not sync.needs_sync)
+                ):
+                    counter.abort_unregistered_selection(
+                        producer_id, prev_producer_index=rollback_prev
+                    )
             except Exception as exc:  # noqa: BLE001
                 cleanup_error = str(exc)
             for rid in dict.fromkeys(rids):

@@ -392,18 +392,32 @@ class FlexKVComm:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return int(tensor.item())
 
-    def cp_agrees(self, signature: Optional[bytes]) -> bool:
-        """Compare a 16-byte signature in one CP CPU collective."""
+    @staticmethod
+    def _encode_signature_extrema(signature: Optional[bytes]) -> torch.Tensor:
         if signature is None:
             # A rejected input forces both reductions to the floor, so the
             # decoded minimum and maximum cannot agree.
-            extrema = torch.full((4,), torch.iinfo(torch.int64).min, dtype=torch.int64)
-        else:
-            first = int.from_bytes(signature[:8], "little", signed=True)
-            second = int.from_bytes(signature[8:], "little", signed=True)
-            # The minimum of the complemented words encodes the maximum.
-            extrema = torch.tensor([first, second, ~first, ~second], dtype=torch.int64)
+            return torch.full((4,), torch.iinfo(torch.int64).min, dtype=torch.int64)
+        first = int.from_bytes(signature[:8], "little", signed=True)
+        second = int.from_bytes(signature[8:], "little", signed=True)
+        # The minimum of the complemented words encodes the maximum.
+        return torch.tensor([first, second, ~first, ~second], dtype=torch.int64)
+
+    def cp_agrees(self, signature: Optional[bytes]) -> bool:
+        """Compare a 16-byte signature in one CP CPU collective."""
+        extrema = self._encode_signature_extrema(signature)
         dist.all_reduce(extrema, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
+        return torch.equal(extrema[:2], ~extrema[2:])
+
+    def sync_agrees(self, signature: Optional[bytes]) -> bool:
+        """Compare a 16-byte signature across all node-local TP x CP ranks."""
+        if self.pp_size > 1:
+            raise RuntimeError("sync_agrees only supports PP=1")
+        extrema = self._encode_signature_extrema(signature)
+        if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
+            dist.all_reduce(extrema, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
+        if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
+            dist.all_reduce(extrema, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
         return torch.equal(extrema[:2], ~extrema[2:])
 
     def barrier(self) -> None:
@@ -882,6 +896,7 @@ class FlexKVLayerDoneCounter:
         event = self.events[counter_id]
         if event._finished:
             event.reset_for_new_transfer()
+        self.producer_index = counter_id
         self._task_to_producer[task_id] = counter_id
 
     def update_producer(self) -> int:
@@ -890,11 +905,11 @@ class FlexKVLayerDoneCounter:
             if not event._finished and not event._wait_started:
                 return self.consumer_index
 
-        self.producer_index = (self.producer_index + 1) % self.num_counters
-        assert self.events[
-            self.producer_index
-        ]._finished, "Producer event should be finished before reuse"
-        self.events[self.producer_index].reset_for_new_transfer()
+        next_index = (self.producer_index + 1) % self.num_counters
+        if not self.events[next_index]._finished:
+            raise RuntimeError("Producer event should be finished before reuse")
+        self.producer_index = next_index
+        self.events[next_index].reset_for_new_transfer()
         return self.producer_index
 
     def set_consumer(self, task_id: int) -> None:
@@ -914,7 +929,12 @@ class FlexKVLayerDoneCounter:
         self._consumer_task_ids.append(task_id)
 
     def rollback_prepared_transfer(
-        self, task_id: int, producer_id: int, *, transfer_added: bool
+        self,
+        task_id: int,
+        producer_id: int,
+        *,
+        transfer_added: bool,
+        prev_producer_index: Optional[int] = None,
     ) -> None:
         """Undo local counter state when an all-rank preflight fails."""
         if not 0 <= producer_id < self.num_counters:
@@ -937,6 +957,8 @@ class FlexKVLayerDoneCounter:
             if self.consumer_index == producer_id:
                 self.consumer_index = -1
             event.mark_reusable()
+            if prev_producer_index is not None and self.producer_index == producer_id:
+                self.producer_index = prev_producer_index
 
     def validate_prepared_batch(self, task_ids: List[int], producer_id: int) -> None:
         """Require one complete, unlaunched consumer batch before coalescing."""
@@ -958,7 +980,12 @@ class FlexKVLayerDoneCounter:
         self.validate_prepared_batch(task_ids, producer_id)
         self.events[producer_id].wait_remaining = [1] * self.num_layers
 
-    def abort_unregistered_selection(self, producer_id: int) -> None:
+    def abort_unregistered_selection(
+        self,
+        producer_id: int,
+        *,
+        prev_producer_index: Optional[int] = None,
+    ) -> None:
         """Release a freshly selected leader counter before registration."""
         if not 0 <= producer_id < self.num_counters:
             raise ValueError(
@@ -973,6 +1000,8 @@ class FlexKVLayerDoneCounter:
                 f"Counter {producer_id} already has registered transfers"
             )
         event.mark_reusable()
+        if prev_producer_index is not None and self.producer_index == producer_id:
+            self.producer_index = prev_producer_index
 
     def wait_until(self, threshold: int) -> None:
         if self.consumer_index < 0:
