@@ -255,3 +255,12 @@ def test_mooncake_store_client_hotpath_logs_at_debug_not_info():
         flexkv_logger.logger.removeHandler(handler)
         flexkv_logger.logger.setLevel(prev_level)
         flexkv_logger.enabled = prev_enabled
+
+
+def test_cache_engine_has_no_segv_debug_info_logs():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1] / "flexkv" / "cache" / "cache_engine.py"
+    ).read_text(encoding="utf-8")
+    assert "[FlexKV-SEGV-DEBUG]" not in source
