@@ -698,7 +698,15 @@ class KVTaskManager:
                         cpu_res.num_matched_blocks,
                         ssd_res.num_matched_blocks,
                     )
-                    if not swa_aware and local_blocks >= req.block_end_idx:
+                    should_skip_fn = getattr(
+                        self.cache_engine, "should_skip_remote_prefetch", None
+                    )
+                    skip_remote_probe = (
+                        bool(should_skip_fn(local_blocks, req.block_end_idx))
+                        if callable(should_skip_fn)
+                        else (local_blocks >= req.block_end_idx)
+                    )
+                    if not swa_aware and skip_remote_probe:
                         graph, return_mask, callback, op_callback_dict, task_end_op_id = (
                             self.cache_engine._get_locked(
                                 request_id=task_id,

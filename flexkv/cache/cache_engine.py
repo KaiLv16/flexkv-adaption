@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import logging
+import os
 import threading
 import time
 from functools import partial, wraps
@@ -54,6 +55,16 @@ from flexkv.metrics import FlexKVMetricsCollector, init_global_collector, get_gl
 
 DEVICE_TYPE: List[str] = ['CPU', 'GPU', 'SSD', 'REMOTE']
 _VALID_EVICTION_POLICIES = {'lru', 'lfu', 'slru', 'fifo', 'mru', 'filo'}
+
+
+def _parse_nonneg_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
 
 
 def _synchronized_cache_tree(method: Callable) -> Callable:
@@ -972,6 +983,9 @@ class GlobalCacheEngine:
         self.ssd_cache_engine = None
         self.remote_cache_engine = None
         self.use_mooncake_store_backend = cache_config.use_mooncake_store_backend
+        self._l3_prefetch_min_uncached_tokens = _parse_nonneg_int_env(
+            "FLEXKV_L3_PREFETCH_MIN_UNCACHED_TOKENS", 0
+        )
         if self.use_mooncake_store_backend:
             # Product rule (M0): mooncake REMOTE2H runs in prefetch only;
             # compute retrieve matches local tiers and does H2D.
@@ -1245,6 +1259,16 @@ class GlobalCacheEngine:
                 swa_aware=swa_aware,
             )
 
+    def should_skip_remote_prefetch(self, local_blocks: int, block_end_idx: int) -> bool:
+        """Return True when local CPU/SSD already leaves fewer uncached tokens than threshold."""
+        if local_blocks >= block_end_idx:
+            return True
+        min_uncached = int(getattr(self, "_l3_prefetch_min_uncached_tokens", 0) or 0)
+        if min_uncached <= 0:
+            return False
+        unmatched_tokens = (block_end_idx - local_blocks) * self.tokens_per_block
+        return unmatched_tokens < min_uncached
+
     def _get_with_lockfree_remote_match(self,
                                         request_id: int,
                                         sequence_meta: SequenceMeta,
@@ -1278,7 +1302,13 @@ class GlobalCacheEngine:
                     cpu_res.num_matched_blocks,
                     ssd_res.num_matched_blocks,
                 )
-                if not swa_aware and local_blocks >= block_end_idx:
+                if not swa_aware and (
+                    local_blocks >= block_end_idx
+                    or (
+                        temp_cache_strategy.ignore_gpu
+                        and self.should_skip_remote_prefetch(local_blocks, block_end_idx)
+                    )
+                ):
                     return self._get_locked(
                         request_id=request_id,
                         sequence_meta=sequence_meta,
@@ -1695,7 +1725,7 @@ class GlobalCacheEngine:
                 cpu_matched_result.num_matched_blocks,
                 ssd_matched_result.num_matched_blocks,
             )
-            if local_blocks < block_mask_end:
+            if not self.should_skip_remote_prefetch(local_blocks, block_mask_end):
                 remote_matched_result = self.remote_cache_engine.match(
                     sequence_meta, start_block=local_blocks
                 )
